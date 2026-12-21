@@ -1,0 +1,16 @@
+# Only the project itself is published. Everything is ignored unless it is listed here, so tests, research,
+# measurements and other local files cannot slip into a commit. A new project file needs a line below.
+/*
+!/.gitignore
+!/README.md
+!/manifest.json
+!/src/
+!/assets/
+!/tools/
+/tools/*
+!/tools/icons.sh
+!/tools/pack.sh
+
+.DS_Store
+*.log
+*.tmp

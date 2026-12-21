@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>Darkgift</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <h1><img src="../assets/icon-32.png" alt="" width="20" height="20">Darkgift</h1>
+
+  <main>
+    <section class="site">
+      <p class="host" id="host" hidden></p>
+      <p class="status" id="status" role="status"></p>
+      <button type="button" id="toggle" hidden></button>
+    </section>
+
+    <fieldset id="when">
+      <legend>Make websites dark</legend>
+      <label><input type="radio" name="when" id="when-always"> Always</label>
+      <label><input type="radio" name="when" id="when-system"> When my computer is in dark mode</label>
+      <label><input type="radio" name="when" id="when-never"> Never</label>
+    </fieldset>
+  </main>
+
+  <script src="settings.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

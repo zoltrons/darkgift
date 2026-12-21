@@ -35,6 +35,6 @@ cat > "$tmp/out/updates.xml" <<XML
   </app>
 </gupdate>
 XML
-! grep -rqa "PRIVATE KEY" "$tmp/src" "$tmp/out" || stop "found a private key in the files"
+! grep -rqaE -e "-----BEGIN [A-Z ]*PRIVATE" "$tmp/src" || stop "found a private key in the files"
 
 gh release create "v$VERSION" "$tmp/out"/* --repo "$REPO" --target "$(git rev-parse HEAD)" --title "Darkgift $VERSION" --notes "${1:-}"

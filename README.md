@@ -14,7 +14,10 @@ No tracking, no servers, no dependencies.
 Needs a Chromium browser, version 131 or later. Both files are in the
 [latest release](https://github.com/zoltrons/darkgift/releases/latest).
 
-**Helium:** open `helium://extensions`, turn on **Developer mode** and drop the `.crx` file on the page. It updates itself.
+**Helium:**
+
+1. Open `helium://flags/#extension-mime-request-handling`, choose **Always prompt for install** and restart Helium.
+2. Click the `.crx` file in the release and confirm. Darkgift updates itself from then on.
 
 **Chrome:** only accepts packages from its own store. Unpack the `.zip`, open `chrome://extensions`, turn on
 **Developer mode**, click **Load unpacked** and select the folder. Updates are manual.

@@ -11,11 +11,13 @@ No tracking, no servers, no dependencies.
 
 ## Install
 
-Works in Chrome, Helium and other Chromium browsers, version 131 or later.
+Needs a Chromium browser, version 131 or later. Both files are in the
+[latest release](https://github.com/zoltrons/darkgift/releases/latest).
 
-1. Download the zip from the latest release and unpack it.
-2. Open `chrome://extensions` and turn on **Developer mode**.
-3. Click **Load unpacked** and select the unpacked folder.
+**Helium:** open `helium://extensions`, turn on **Developer mode** and drop the `.crx` file on the page. It updates itself.
+
+**Chrome:** only accepts packages from its own store. Unpack the `.zip`, open `chrome://extensions`, turn on
+**Developer mode**, click **Load unpacked** and select the folder. Updates are manual.
 
 ## How it works
 
@@ -24,4 +26,4 @@ colors, and the browser does the rest. That keeps large pages fast.
 
 ## Build
 
-`sh tools/pack.sh` creates a clean copy in `dist/`.
+`sh tools/pack.sh` creates a clean copy in `dist/`. `sh tools/release.sh` signs and publishes a version.

@@ -2,7 +2,8 @@
   "manifest_version": 3,
   "incognito": "split",
   "name": "Darkgift",
-  "version": "1.0",
+  "version": "1.1",
+  "update_url": "https://github.com/zoltrons/darkgift/releases/latest/download/updates.xml",
   "description": "Turns light websites dark without breaking them. Leaves sites alone that have their own dark theme.",
   "icons": {
     "16": "assets/icon-16.png",

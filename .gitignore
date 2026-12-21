@@ -10,6 +10,7 @@
 /tools/*
 !/tools/icons.sh
 !/tools/pack.sh
+!/tools/release.sh
 
 .DS_Store
 *.log

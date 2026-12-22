@@ -144,6 +144,16 @@ function rememberImages(origin, list) {
   return rememberChain;
 }
 
+// A new version may judge images differently, so answers of the old one must not outlive it.
+if (typeof chrome !== 'undefined' && chrome.runtime?.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    rememberChain = rememberChain.then(async () => {
+      const origins = (await chrome.storage.local.get(IMAGES_KEY))[IMAGES_KEY];
+      if (Array.isArray(origins)) await chrome.storage.local.remove([IMAGES_KEY, ...origins.map((o) => `${IMAGES_KEY}:${o}`)]);
+    }).catch(() => {});
+  });
+}
+
 function handleMessage(msg, sender, reply) {
   if (!msg || typeof msg !== 'object') return false;
   const extId = typeof chrome !== 'undefined' ? chrome.runtime?.id : null;
@@ -173,7 +183,7 @@ function handleMessage(msg, sender, reply) {
     return true;
   }
   if (msg.type !== 'classify') return false;
-  if (typeof msg.url !== 'string' || !msg.url.length || !['img', 'bg', 'tone'].includes(msg.kind)) {
+  if (typeof msg.url !== 'string' || !msg.url.length || !['img', 'bg', 'sprite', 'tone'].includes(msg.kind)) {
     reply({ type: 0 });
     return false;
   }
@@ -218,11 +228,14 @@ const NEUTRAL_HUE = [0, 1, 2].flatMap((r) => [
   0,
   NM[r][4],
 ]);
-const MATRIX = Object.assign(Object.create(null), {
-  1: [-1, 0, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 1, 0],
-  2: [0.574, -1.43, -0.144, 0, 1, -0.426, -0.43, -0.144, 0, 1, -0.426, -1.43, 0.856, 0, 1, 0, 0, 0, 1, 0],
-  neutral: [...NEUTRAL_HUE, 0, 0, 0, 1, 0],
-  dim: [0.4, 0, 0, 0, 0, 0, 0.4, 0, 0, 0, 0, 0, 0.4, 0, 0, 0, 0, 0, 1, 0],
+const matrixFilter = (matrix) => `<feColorMatrix type="matrix" values="${matrix.map((v) => +v.toFixed(4)).join(' ')}"/>`;
+const FILTER = Object.assign(Object.create(null), {
+  1: matrixFilter([-1, 0, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 1, 0]),
+  2: matrixFilter([0.574, -1.43, -0.144, 0, 1, -0.426, -0.43, -0.144, 0, 1, -0.426, -1.43, 0.856, 0, 1, 0, 0, 0, 1, 0]),
+  neutral: matrixFilter([...NEUTRAL_HUE, 0, 0, 0, 1, 0]),
+  vivid: X.KEEP_VIVID,
+  sprite: X.KEEP_LIGHT,
+  dim: matrixFilter([0.4, 0, 0, 0, 0, 0, 0.4, 0, 0, 0, 0, 0, 0.4, 0, 0, 0, 0, 0, 1, 0]),
 });
 
 const SAFE_IMAGE_MIME_RE = /^image\/[a-z0-9.+-]+$/i;
@@ -333,7 +346,8 @@ async function classify({ url, kind, box, referrer }, sameOrigin = false, sender
   const canExpose = /^data:/i.test(url)
     || (sameOrigin && (!res.url || isSameOriginUrl(res.url, origin)))
     || (res.headers.get('access-control-allow-origin') || '').trim() === '*';
-  if (kind === 'bg' && !canExpose) {
+  const copies = kind === 'bg' || kind === 'sprite';
+  if (copies && !canExpose) {
     res.body?.cancel?.().catch(() => {});
     return { type: 0 };
   }
@@ -357,7 +371,7 @@ async function classify({ url, kind, box, referrer }, sameOrigin = false, sender
     const [w, h] = svgSize(text);
     // shouldInvertSVGImage: monochrome SVGs are adjusted like page content (neutralize), colourful ones kept.
     const adjust = !svgSuitsDark(text) && !svgIsColorful(text) && !svgPaintsOpaqueBackdrop(text);
-    result = { svg: true, type: adjust ? 'neutral' : 0, w, h };
+    result = { svg: true, type: !adjust ? 0 : [...svgPaints(text)].some(X.isVivid) ? 'vivid' : 'neutral', w, h };
   } else {
     const bitmap = await createImageBitmap(new Blob([buf], { type: type || 'image/png' }));
     try {
@@ -366,16 +380,16 @@ async function classify({ url, kind, box, referrer }, sameOrigin = false, sender
         const { bright, solid } = crop ? toneOf(bitmap, crop) : {};
         // Thin tiles and parts of a sprite are interface: flip them like any surface. Pictures only get dimmer.
         const part = crop && crop.w * crop.h < bitmap.width * bitmap.height / 2;
-        const matrix = part || Math.min(bitmap.width, bitmap.height) <= 64 ? MATRIX.neutral : MATRIX.dim;
-        if (bright && canExpose && buf.byteLength <= MAX_SVG_BYTES) result = { bright, dataUrl: wrapper(buf, type, bitmap.width, bitmap.height, matrix) };
+        const filter = part || Math.min(bitmap.width, bitmap.height) <= 64 ? FILTER.neutral : FILTER.dim;
+        if (bright && canExpose && buf.byteLength <= MAX_SVG_BYTES) result = { bright, dataUrl: wrapper(buf, type, bitmap.width, bitmap.height, filter) };
         else result = { bright: !!bright && solid }; // the page can still multiply it with a gray, if nothing shines through
       } else result = { svg: false, type: classifyBitmap(bitmap), w: bitmap.width, h: bitmap.height };
     } finally {
       bitmap.close();
     }
   }
-  if (result.type && kind === 'bg') {
-    result.dataUrl = wrapper(buf, isSvg ? 'image/svg+xml' : type, result.w, result.h, MATRIX[result.type]);
+  if (result.type && copies) {
+    result.dataUrl = wrapper(buf, isSvg ? 'image/svg+xml' : type, result.w, result.h, FILTER[kind === 'sprite' ? kind : result.type]);
   }
   const caching = res.headers.get('cache-control') || '';
   if (/\bno-store\b/i.test(caching)) result.noStore = true;
@@ -512,8 +526,7 @@ function svgIsColorful(text) {
 // a dark one of their own. Shapes without any paint are black, so no paint at all means dark.
 function svgSuitsDark(text) {
   const paints = [...svgPaints(text)], lum = X.relativeLuminance;
-  const fine = (c) => lum(c) >= X.C.LUM_THRESHOLD || (X.isHued(c) && lum(c) >= 0.05);
-  return paints.length > 0 && (paints.every(fine) || (!fine(paints[0]) && paints.some((c) => lum(c) > 0.8)));
+  return paints.length > 0 && (paints.every(X.suitsDark) || (!X.suitsDark(paints[0]) && paints.some((c) => lum(c) > 0.8)));
 }
 // The first painted child (unwrapping <g>/<a>) is an axis-aligned rectangle covering the viewBox with an opaque fill.
 function svgPaintsOpaqueBackdrop(text) {
@@ -572,14 +585,13 @@ function svgSize(text) {
 }
 
 // Background images cannot take a CSS filter without affecting the element's content, so they are
-// re-served as an SVG that draws the original through the recovered matrix.
-function wrapper(buf, type, w, h, matrix) {
+// re-served as an SVG that draws the original through the filter.
+function wrapper(buf, type, w, h, filter) {
   const sw = Number.isFinite(w) && w > 0 ? w : 300;
   const sh = Number.isFinite(h) && h > 0 ? h : 150;
   const safeType = SAFE_IMAGE_MIME_RE.test(type) ? type : 'image/png';
-  const values = matrix.map((v) => +v.toFixed(4)).join(' ');
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${sw}" height="${sh}" viewBox="0 0 ${sw} ${sh}">`
-    + `<filter id="n" color-interpolation-filters="sRGB"><feColorMatrix type="matrix" values="${values}"/></filter>`
+    + `<filter id="n" color-interpolation-filters="sRGB">${filter}</filter>`
     + `<image width="${sw}" height="${sh}" filter="url(#n)" href="data:${safeType};base64,${base64(buf)}"/></svg>`;
   return 'data:image/svg+xml;base64,' + base64(encoder.encode(svg));
 }

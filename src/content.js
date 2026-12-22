@@ -38,7 +38,8 @@
     ::placeholder { color: #a0a0a0; }
     :where([${I.ATTR}="1"]) { filter: invert(1); }
     :where([${I.ATTR}="2"]) { filter: invert(1) hue-rotate(180deg); }
-    :where([${I.ATTR}="neutral"]) { filter: invert(1) hue-rotate(180deg) contrast(0.7857) brightness(1.12); }`);
+    :where([${I.ATTR}="neutral"]) { filter: invert(1) hue-rotate(180deg) contrast(0.7857) brightness(1.12); }
+    :where([${I.ATTR}="vivid"]) { filter: url(#${I.FILTER_ID}); }`);
     hintSheet = makeSheet(''); inlineSheet = makeSheet('');
     noTransitions = makeSheet('*, *::before, *::after { transition-property: none !important; }');
     // A page without a background of its own is white paper, which must match its white boxes. Blink's dark canvas
@@ -153,7 +154,7 @@
       if (kind === 'day' || (!fresh && (kind === 'img' || copy === 'no'))) continue;
       if (fresh && (kind === 'bright' || kind === 'use')) twins.settle(key);
       if (copy === 'no') { saved.set(kind + ' ' + key, [kind, key, copy]); continue; }
-      if (kind === 'img' ? !/^(?:[012]|neutral)$/.test(copy) : !/^(?:data:image\/svg\+xml;base64,[\w+/=]+)?$/.test(copy)) continue;
+      if (kind === 'img' ? !/^(?:[012]|neutral|vivid)$/.test(copy) : !/^(?:data:image\/svg\+xml;base64,[\w+/=]+)?$/.test(copy)) continue;
       saved.set(kind + ' ' + key, [kind, key, copy]);
       if (kind === 'img') imageTypes.set(key, copy); else twins.learn(kind, key, copy);
     }
@@ -408,6 +409,7 @@
         root.adoptedStyleSheets = root.adoptedStyleSheets.filter((s) => !ours.has(s) || s === noTransitions);
         for (const el of root.querySelectorAll(`[${MARK}]`)) setMark(el, null);
         for (const name of [I.ATTR, PAPER_MARK, BADGE_MARK]) for (const el of root.querySelectorAll(`[${name}]`)) el.removeAttribute(name);
+        root.getElementById(I.FILTER_ID)?.remove();
       }
       for (const ref of wrapped) if (ref.deref()) unwrapImportant(ref.deref());
       wrapped.clear();
@@ -446,13 +448,14 @@
     apply(judge(estimate) || Light);
   }
   // Everything that can turn a light page into one with its own dark theme, as a short hash. While it stays the
-  // same there is no reason to judge again: that means restyling the page twice.
+  // same there is no reason to judge again: that means restyling the page twice. A light verdict on a dark canvas is
+  // odd, and half a page can cause it, so the finished page gets another one.
   function lookOf() {
     const words = (el) => (el ? [...el.classList].filter((w) => THEME.test(w)) : []);
     const attrs = (el) => (el ? THEME_ATTRS.map((name) => el.getAttribute(name) || '') : []);
     const inline = (el) => (el?.getAttribute('style') || '').split(';').filter((d) => THEME.test(d));
     const meta = doc.querySelector('meta[name="color-scheme" i]')?.content || '';
-    const text = JSON.stringify([osDark.matches, meta, [...S.facts.schemes.values()].map(([, value]) => value).sort(), ...[html, doc.body].map((el) => [words(el), attrs(el), inline(el)])]);
+    const text = JSON.stringify([osDark.matches, meta, [...S.facts.schemes.values()].map(([, value]) => value).sort(), ...[html, doc.body].map((el) => [words(el), attrs(el), inline(el)]), ...(hasDarkCanvas() ? [doc.readyState] : [])]);
     let hash = 0;
     for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) | 0;
     return 'l' + (hash >>> 0).toString(36);
@@ -467,27 +470,37 @@
     if (active && !isSubframe && wantDark() && isPlainlyLight()) apply(Light); else decide(byLayout);
   }
 
-  // A page whose own canvas is light counts as light whatever lies on it, and that can be seen without taking the
-  // twins away: of the authored backgrounds that match <body> or <html>, the winner is the one whose dark version
-  // is on screen now. Anything less clear returns false and gets the full verdict.
-  const mayOptOut = (value) => /\b(?:dark|only)\b/.test(value);
-  function isPlainlyLight() {
-    const hits = (el, selector) => { try { return el.matches(selector); } catch { return false; } };
-    const els = [doc.body, html].filter(Boolean);
-    if (!S.facts.backgrounds) return false;
-    if (mayOptOut(doc.querySelector('meta[name="color-scheme" i]')?.content || '')) return false;
-    if ([...S.facts.schemes.values()].some(([selector, value]) => mayOptOut(value) && els.some((el) => hits(el, selector)))) return false;
-    for (const el of els) {
-      if (/background|color-scheme/.test(el.getAttribute('style') || '') || el.hasAttribute('bgcolor')) return false;
+  const hits = (el, selector) => { try { return el.matches(selector); } catch { return false; } };
+  // The background <body> or <html> was written with: of the authored ones that match, the one that is on screen now,
+  // in its dark version while the twins are on. White and #212121 look alike then: the darkest counts, which at worst
+  // costs a full verdict. Null when there is none, undefined when it is not clear.
+  function authoredCanvas() {
+    if (active && !S.facts.backgrounds) return undefined;
+    for (const el of [doc.body, html].filter(Boolean)) {
+      if (/background/.test(el.getAttribute('style') || '') || el.hasAttribute('bgcolor')) return undefined;
       const cs = getComputedStyle(el), now = X.parseColor(cs.backgroundColor);
-      if (cs.backgroundImage.includes('url(')) return false;
+      if (cs.backgroundImage.includes('url(')) return undefined;
+      if (!active) { if (now) return now; continue; }
       const rules = S.facts.backgrounds.filter(([rule]) => hits(el, rule.selectorText));
       if (!now || !rules.length) continue;
       const colors = rules.map(([, style]) => S.authoredBackground(style)).map((v) => X.parseColor(/^var\(\s*(--[\w-]+)/.test(v) ? cs.getPropertyValue(RegExp.$1).trim() : v));
-      const authored = colors.find((c) => c && X.roles.b(c).every((v, i) => Math.abs(v - now[i]) < 0.01));
-      return !!authored && authored[3] === 1 && X.relativeLuminance(authored) > 0.5;
+      return colors.filter((c) => c && X.roles.b(c).every((v, i) => Math.abs(v - now[i]) < 0.01))
+        .sort((a, b) => X.relativeLuminance(a) - X.relativeLuminance(b))[0];
     }
-    return true; // no background at all: white
+    return null;
+  }
+  const hasDarkCanvas = () => { const c = authoredCanvas(); return !!c && c[3] === 1 && X.relativeLuminance(c) < X.C.LUM_THRESHOLD; };
+
+  // A page whose own canvas is light counts as light whatever lies on it, and that can be seen without taking the
+  // twins away. Anything less clear returns false and gets the full verdict.
+  const mayOptOut = (value) => /\b(?:dark|only)\b/.test(value);
+  function isPlainlyLight() {
+    const els = [doc.body, html].filter(Boolean);
+    if (mayOptOut(doc.querySelector('meta[name="color-scheme" i]')?.content || '')) return false;
+    if ([...S.facts.schemes.values()].some(([selector, value]) => mayOptOut(value) && els.some((el) => hits(el, selector)))) return false;
+    if (els.some((el) => /color-scheme/.test(el.getAttribute('style') || ''))) return false;
+    const canvas = authoredCanvas();
+    return canvas === null || (!!canvas && canvas[3] === 1 && X.relativeLuminance(canvas) > 0.5); // none at all: white
   }
 
   const byStyle = (d) => E.estimateFromStyle(d);
@@ -509,7 +522,7 @@
   }
   let paperOnRoot = false;
 
-  let themeTimer = 0;
+  let themeTimer = 0, themeChanged = false;
   const themeObserver = new MutationObserver((records) => {
     const relevant = records.some((r) => {
       if (r.type === 'childList') return [...r.addedNodes, ...r.removedNodes].some((n) => n.localName === 'meta' || n.localName === 'body');
@@ -520,8 +533,15 @@
       const a = words(now), b = words(old);
       return [...a.filter((w) => !b.includes(w)), ...b.filter((w) => !a.includes(w))].some((w) => THEME.test(w));
     });
-    if (!relevant || themeTimer) return;
-    themeTimer = setTimeout(() => { themeTimer = 0; watchTheme(); decideIfChanged(); }, 200);
+    themeChanged ||= relevant;
+    // Around loading, a class of any name may bring the dark background that a script left out at first.
+    if (themeTimer || !(themeChanged || (S.facts.backgrounds && appearance !== Dark))) return;
+    themeTimer = setTimeout(() => {
+      themeTimer = 0;
+      if (!themeChanged && !hasDarkCanvas()) return;
+      themeChanged = false;
+      watchTheme(); decideIfChanged();
+    }, 200);
   });
   function watchTheme() {
     const attrs = { attributes: true, attributeOldValue: true, attributeFilter: ['class', 'style', ...THEME_ATTRS] };
@@ -560,7 +580,11 @@
     // last visit. A page that names its color schemes may be one to leave alone, which is worth knowing early.
     const onParsed = () => {
       watchTheme();
-      if (!active) decide(byStyle);
+      // A site that was dark last time and has not painted its canvas yet is not white, only unfinished.
+      if (!active) {
+        if (wasLight !== false || E.rootBackground(doc).hasAuthoredBg) decide(byStyle);
+        else setTimeout(() => { if (appearance === null) decide(byStyle); }, 1000); // one hanging image holds up the load event
+      }
       else if (doc.querySelector('meta[name="color-scheme" i]') || [...S.facts.schemes.values()].some(([, value]) => mayOptOut(value))) decideIfChanged();
       if (active && twins.candidates.size) queueIcons();
     };
@@ -569,7 +593,7 @@
       if (isSubframe) return;
       requestIdleCallback(() => {
         if (active) { decideIfChanged(); findShadows(doc); } else decide(byLayout);
-        S.facts.backgrounds = null; // only needed for the first verdict
+        setTimeout(() => { S.facts.backgrounds = null; }, 3000); // a fast page finishes before its script brings the canvas
         fitPaper();
         // An app shell says nothing about the page that a script is about to render into it.
         if (doc.getElementsByTagName('*').length < 80) setTimeout(() => decide(byLayout), 2500);

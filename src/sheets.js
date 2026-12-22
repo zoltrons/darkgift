@@ -251,6 +251,13 @@
   // Every question to CSSOM leaves JavaScript, so ask only what the declaration at hand needs.
   function declarations(style, build = null, inline = false) {
     let out = '', photo = '', borders = '', triangle = null, buttons = null;
+    // A light line on a dark box of its own, such as a search field in a black bar, was made to be seen there.
+    const isLitLine = (value) => {
+      const line = isLiteral(value) && X.parseColor(value);
+      if (!line || X.relativeLuminance(line) < X.C.LUM_THRESHOLD) return false;
+      const box = X.parseColor(style.getPropertyValue('background-color').trim());
+      return !!box && box[3] === 1 && X.relativeLuminance(box) < 0.05;
+    };
     const force = (prop) => (inline || style.getPropertyPriority(prop) ? '!important' : '');
     for (let i = 0, n = style.length; i < n; i++) {
       const prop = style[i];
@@ -275,13 +282,14 @@
           const all = style.getPropertyValue('border-color'); // empty unless all four sides are known
           if (all && !/\s/.test(all.replace(/\([^()]*\)/g, ''))) {
             borders = 'done';
-            out += `border-color:${convert('l', all)}${force(prop)};`;
+            out += `border-color:${isLitLine(all) ? all : convert('l', all)}${force(prop)};`;
             continue;
           }
           borders = 'each';
           if (!all || all.includes('transparent')) triangle = triangleRole(style);
         }
         if (triangle) role = triangle;
+        else if (isLitLine(style.getPropertyValue(prop))) value = style.getPropertyValue(prop);
       } else if (prop === 'background-color') {
         const mask = style.getPropertyValue('mask-image') || style.getPropertyValue('mask');
         if ((mask && mask !== 'none' && mask !== 'initial') || style.getPropertyValue(`${SOURCE}mask`)) role = 't'; // an icon drawn with its background
@@ -378,7 +386,7 @@
   function create({ fetchCss, onStale, restyle }) {
     const twins = new WeakMap();   // source sheet -> twin
     const fetched = new Map();     // href -> { copy: readable sheet or null, users: sources to rebuild on arrival }
-    const icons = new Map();       // absolute url -> replacement data URL
+    const icons = new Map();       // absolute url -> replacement data URL, or selector + url -> one for the part of a sprite that this rule shows
     const candidates = new Map();  // selector + url -> { key, selector, url, ... } still to be looked at
     const seen = new Set();        // the same keys, never looked at twice
     const users = new Map();       // key or url -> WeakRefs of the sources whose twins use it
@@ -419,7 +427,7 @@
           // Always absolute: a constructed sheet resolves relative URLs against the page, not the original file.
           const href = absolute(token, build.base);
           if (!href) return token;
-          const selector = build.rule?.selectorText || '', key = selector + ' ' + href, copy = bright.get(key) || icons.get(href);
+          const selector = build.rule?.selectorText || '', key = selector + ' ' + href, copy = bright.get(key) || icons.get(key) || icons.get(href);
           for (const id of [key, href]) {
             const list = (users.get(id) || []).filter((ref) => ref.deref());
             if (!list.some((ref) => ref.deref() === source)) list.push(build.ref ||= new WeakRef(source));

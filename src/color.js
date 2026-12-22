@@ -67,6 +67,30 @@
     return [clamp01(k - a * r), clamp01(k - a * g), clamp01(k - a * bl), al];
   }
 
+  // Visible on a dark page as it is: light, or clearly colored.
+  const suitsDark = (c) => relativeLuminance(c) >= C.LUM_THRESHOLD || (isHued(c) && relativeLuminance(c) >= 0.05);
+  // For drawings that mix dark ink with a brand color: flips like the "neutral" filter in content.js, but leaves
+  // vivid colors of middling luminance as they are. Brighter ones still flip, since dark text may lie on them.
+  // No CSS filter function can tell colors apart. The discrete tables cut at multiples of 0.2 (spread) and 0.05 (luminance).
+  const isVivid = (c) => {
+    const y = relativeLuminance(c);
+    return c[3] > 0 && Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]) >= GRAY_SPREAD && y >= 0.05 && y < 0.35;
+  };
+  const keepFilter = (more) => '<feColorMatrix values=".506 -1.259 -.127 0 1 -.374 -.379 -.127 0 1 -.374 -1.259 .753 0 1 0 0 0 1 0" result="flipped"/>'
+    + '<feColorMatrix in="SourceGraphic" values="1 -1 0 0 0 0 1 -1 0 0 -1 0 1 0 0 0 0 0 1 0"/>' // positive parts add up to max - min
+    + '<feColorMatrix values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1 0 0"/>'
+    + '<feComponentTransfer result="hued"><feFuncA type="discrete" tableValues="0 1 1 1 1"/></feComponentTransfer>'
+    + '<feColorMatrix in="SourceGraphic" color-interpolation-filters="linearRGB" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 .2126 .7152 .0722 0 0" result="luminance"/>'
+    + '<feComponentTransfer><feFuncA type="discrete" tableValues="0 1 1 1 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0"/></feComponentTransfer>'
+    + '<feComposite in2="hued" operator="in" result="kept"/>' + more
+    + '<feComposite in="flipped" in2="kept" operator="out" result="rest"/>'
+    + '<feComposite in="SourceGraphic" in2="kept" operator="in"/>'
+    + '<feComposite in2="rest" operator="arithmetic" k2="1" k3="1"/>';
+  const KEEP_VIVID = keepFilter('');
+  // For sprites with white icons for dark bars next to dark icons: only what is dark flips.
+  const KEEP_LIGHT = keepFilter('<feComponentTransfer in="luminance"><feFuncA type="discrete" tableValues="0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1"/></feComponentTransfer>'
+    + '<feComposite in2="kept" operator="over" result="kept"/>');
+
   // WebCore relativeLuminance: sRGB -> linear -> XYZ(D65).Y, emulating WebKit's float32 maths
   // (float constants, fused multiply-add chain R, G, B); matches Safari to the last bit in 296/300 samples.
   const F = Math.fround, K0 = F(0.04045), K1 = F(12.92), K2 = F(0.055), K3 = F(1.055), K4 = F(2.4);
@@ -306,7 +330,7 @@
   }
 
   global.ADMColor = {
-    C, neutralizeMatrix, neutralize, relativeLuminance, blendSourceOver, q8, isHued,
+    C, neutralizeMatrix, neutralize, relativeLuminance, blendSourceOver, q8, isHued, suitsDark, isVivid, KEEP_VIVID, KEEP_LIGHT,
     roles, ROLE_VARS, roleCss, authoredCss, parseColor, extractColors, serialize,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

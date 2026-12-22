@@ -84,6 +84,7 @@
       ours.add(twin); mine.push(twin);
       if (source.ownerNode) local.push(twin); // an adopted sheet may be shared with roots that have other sheets
     }
+    for (const source of sources) twins.catchUp(source);
     twins.hideRepeats(local);
     const next = [...adopted, ...own, ...mine], current = root.adoptedStyleSheets;
     if (next.length !== current.length || next.some((s, i) => s !== current[i])) root.adoptedStyleSheets = next;

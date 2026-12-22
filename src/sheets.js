@@ -24,6 +24,15 @@
   const TOKEN = /url\((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^)]*)\)|"[^"]*"|'[^']*'|#[\da-f]{3,8}\b|\d[\d.]*[a-z%]*|[a-z_-][\w-]*\(?/gi;
 
   const varValues = new Map(); // custom property -> last value seen in a stylesheet
+  // Variables somebody asked for before a stylesheet declared them. The rule at hand is written again once one does.
+  const missing = new Set(); // by the rule at hand
+  const awaited = new Set(); // by any rule
+  let arrivals = 0;          // how many awaited variables have been declared since
+  function seenValue(name) {
+    const value = varValues.get(name);
+    if (value === undefined && name) { missing.add(name); awaited.add(name); }
+    return value;
+  }
   // [selector, authored value] of the declarations that can tell how the page's canvas was meant to look.
   const facts = { schemes: new Map(), backgrounds: [] };
   const MAX_FACTS = 20000;
@@ -65,7 +74,7 @@
     }
     // rgb(var(--x) / a) and rgb(1 2 3 / var(--a)): the roles never change alpha, so only the channels matter.
     if ((m = /^(rgb|hsl)a?\(\s*var\(\s*(--[\w-]+)\s*\)\s*(?:[/,]\s*([^]+))?\)$/i.exec(value))
-      && (CHANNELS.exec(varValues.get(m[2]) || '')?.[1] === '%' ? 'hsl' : 'rgb') === m[1].toLowerCase() && channelColor(varValues.get(m[2]) || '')) {
+      && (CHANNELS.exec(seenValue(m[2]) || '')?.[1] === '%' ? 'hsl' : 'rgb') === m[1].toLowerCase() && channelColor(varValues.get(m[2]) || '')) {
       return `rgb(var(${twinName(role, m[2])}) / ${m[3] || 1})`;
     }
     if ((m = /^(rgb|hsl)a?\(\s*([\d.]+(?:deg)?[\s,]+[\d.]+%?[\s,]+[\d.]+%?)\s*[/,]\s*(var\([^]+\))\s*\)$/i.exec(value))) {
@@ -84,7 +93,7 @@
     const c = channelColor(value);
     if (keep) make = () => value;
     else if (c) make = (role) => channels(role, c);
-    else if (isLiteral(value) || isColorVar(value) || isUnknownVar(value)) make = (role) => convert(role, value);
+    else if (isLiteral(value) || isColorVar(value)) make = (role) => convert(role, value);
     else if (/gradient|stops/i.test(name) || mapTokens(value, (t) => (isLiteral(t) ? '' : t)) !== value) {
       // Part of a gradient, such as Tailwind's "#fff var(--position)" and "var(--from), var(--to)".
       return `${twinName('b', name)}:${mapTokens(value, gradientToken)}${priority};`;
@@ -131,18 +140,9 @@
   function isColorVar(token, depth = 0) {
     const name = varName(token);
     if (!name || depth > 6) return false;
-    const value = varValues.get(name);
+    const value = seenValue(name);
     if (value === undefined) return COLOR_NAME.test(name);
     return isLiteral(value) || isColorVar(value, depth + 1);
-  }
-
-  // The sheet that declares it may still be loading. A counterpart nobody needs does no harm, a missing one would let
-  // the color of a weaker rule through.
-  function isUnknownVar(token, depth = 0) {
-    const name = varName(token);
-    if (!name || depth > 6) return false;
-    const value = varValues.get(name);
-    return value === undefined || isUnknownVar(value, depth + 1);
   }
 
   // Longhands of a shorthand that contains var() read back empty; find the color in the shorthand text.
@@ -156,7 +156,7 @@
     const found = tokens.find(isLiteral) || tokens.find((t) => isColorVar(t));
     if (found) return found;
     if (tokens.length !== 1 || depth > 6) return null;
-    const value = varValues.get(varName(tokens[0]));
+    const value = seenValue(varName(tokens[0]));
     if (!value) return tokens[0];
     const inner = pickColor(value, depth + 1);
     return inner === value ? tokens[0] : inner; // the variable as a whole is the color, whatever it holds elsewhere
@@ -198,7 +198,7 @@
       if (!text) { if (build) build.lossy = true; return null; }
       if (role !== 'image') value = pickColor(text);
       else value = /gradient\(|url\(/.test(text) ? splitTop(text, /\s/).filter((t) => /gradient\(|url\(/.test(t)).join(' ')
-        : varValues.get(varName(text.trim()));
+        : seenValue(varName(text.trim()));
       if (!value || (role === 'image' && !/gradient\(/.test(value))) return null;
     }
     if (role.length === 1) return convert(role, value);
@@ -229,7 +229,7 @@
   const THEME_BACK = /^--(?:theme-|color-|page-|section-)?(?:background|bg|surface)(?:-(?:primary|default|base))?$/i;
   function lightButtons(style) {
     const lum = (name, depth = 0) => {
-      const value = style.getPropertyValue(name).trim() || varValues.get(name) || '', next = varName(value);
+      const value = style.getPropertyValue(name).trim() || seenValue(name) || '', next = varName(value);
       if (next) return depth > 6 ? NaN : lum(next, depth + 1);
       const c = isLiteral(value) && X.parseColor(value);
       return c && c[3] === 1 ? X.relativeLuminance(c) : NaN;
@@ -244,7 +244,7 @@
   // belongs to a chart that is dark already.
   const GRID_RULE = /grid[\w-]*(?:[\s>]+(?:line|path))?$/i;
   const isGridLine = (value, rule) => (/^var\(\s*--[\w-]*grid/i.test(value) || GRID_RULE.test(rule?.selectorText || ''))
-    && !isWhite(varValues.get(varName(value)) || value);
+    && !isWhite(seenValue(varName(value)) || value);
 
   // The dark version of one declaration block. Colors that stay the same are copied too, or a twin of a
   // weaker rule would beat them.
@@ -259,7 +259,7 @@
         if (prop.startsWith('--')) {
           if (prop.startsWith(SOURCE)) continue;
           const value = style.getPropertyValue(prop).trim();
-          if (!inline) varValues.set(prop, value);
+          if (!inline) { varValues.set(prop, value); if (awaited.delete(prop)) arrivals++; }
           if (!inline && BUTTON_BACK.test(prop)) buttons ||= lightButtons(style);
           out += twinVariable(prop, value, force(prop), buttons?.some((stem) => prop.startsWith(stem)));
         } else if (prop === 'all') {
@@ -466,22 +466,23 @@
       if (!twin || twin.cssRules.length !== rules.length) {
         twin ||= new CSSStyleSheet();
         const lossy = [];
-        const text = Array.from(rules, (rule, i) => {
+        const own = Array.from(rules, (rule, i) => {
           build.lossy = false;
-          const dark = ruleText(rule, build) || NOTHING;
+          const line = makeLine(rule, build);
           if (build.lossy) lossy.push(i);
-          return dark;
+          return line;
         });
         gaps.delete(twin);
         if (lossy.length) {
           const copy = source.href ? prefetch(source.href, source)
             : source.ownerNode?.localName === 'style' ? parse(source.ownerNode.textContent) : null;
           // Different counts mean that CSSOM edits or imports moved the rules apart.
-          if (copy?.cssRules.length === rules.length) for (const i of lossy) text[i] = ruleText(copy.cssRules[i], build) || NOTHING;
+          if (copy?.cssRules.length === rules.length) for (const i of lossy) own[i] = makeLine(copy.cssRules[i], build);
           else if (!copy) gaps.set(twin, lossy);
         }
-        twin.replaceSync(text.join('\n'));
-        lines.set(twin, text.map((t) => ({ text: t, hidden: false, last: false })));
+        twin.replaceSync(own.map((line) => line.text).join('\n'));
+        lines.set(twin, own);
+        caughtUp.delete(twin);
         texts.delete(twin);
         twins.set(source, twin);
       }
@@ -495,25 +496,42 @@
     const gaps = new WeakMap(); // twin -> indexes
     function fillGaps(source, copy) {
       const twin = twins.get(source), own = lines.get(twin), indexes = gaps.get(twin);
-      if (!indexes || !own || own.length !== copy.cssRules.length) return false;
-      gaps.delete(twin);
+      if (!indexes || own.length !== copy.cssRules.length || own.length !== twin.cssRules.length) return false;
       const build = makeBuild(source);
-      let changed = false;
-      for (const i of indexes) {
-        const text = ruleText(copy.cssRules[i], build) || NOTHING;
-        if (text === own[i].text) continue;
-        twin.deleteRule(i);
-        twin.insertRule(text, i);
-        editLine(twin, i, 1, text);
-        changed = true;
-      }
-      if (changed) onStale(); // the rules may repeat others now
+      for (const i of indexes) rewrite(twin, i, copy.cssRules[i], build);
+      onStale(); // the rules may repeat others now
       return true;
+    }
+    function rewrite(twin, i, rule, build) {
+      const line = makeLine(rule, build), own = lines.get(twin);
+      if (line.text === own[i].text) { own[i].rule = line.rule; own[i].awaits = line.awaits; return; }
+      twin.deleteRule(i);
+      twin.insertRule(line.text, i);
+      editLine(twin, i, 1, line);
+    }
+    // Writes the rules again that looked for a variable no stylesheet had declared yet, so that the order in which
+    // the sheets arrive makes no difference.
+    const caughtUp = new WeakMap(); // twin -> arrivals at its last check
+    function catchUp(source) {
+      const twin = twins.get(source), own = lines.get(twin);
+      if (!own || caughtUp.get(twin) === arrivals || own.length !== twin.cssRules.length) return;
+      caughtUp.set(twin, arrivals);
+      let build = null;
+      own.forEach((line, i) => {
+        if (line.awaits?.some((name) => varValues.has(name))) rewrite(twin, i, line.rule, build ||= makeBuild(source));
+      });
     }
 
     // Bundlers copy shared rules into every chunk. Of equal rules only the last one can win, but Blink would match
     // each of them against every element, so the earlier ones are taken out of the twins.
-    const lines = new WeakMap(); // twin -> one { text, hidden, last } per rule; last: hides an earlier equal one
+    // Per rule: its text; hidden: a later one is equal; last: it hides an earlier one; awaits: the variables that `rule`
+    // looked for in vain.
+    const lines = new WeakMap(); // twin -> [{ text, hidden, last, rule, awaits }]
+    function makeLine(rule, build) {
+      missing.clear();
+      const text = ruleText(rule, build) || NOTHING, awaits = missing.size ? [...missing] : null;
+      return { text, hidden: false, last: false, rule: awaits && rule, awaits };
+    }
     function hideRepeats(list) {
       const media = new Map(); // media text -> (rule text -> its last line)
       for (let n = list.length - 1; n >= 0; n--) {
@@ -535,22 +553,20 @@
       }
     }
     // Keeps the lines in step with one edit of the twin.
-    function editLine(twin, index, removed, text) {
-      const own = lines.get(twin);
-      if (!own) return;
-      if (!removed || text === undefined) gaps.delete(twin); // the indexes have moved
-      const old = own.splice(index, removed, ...(text === undefined ? [] : [{ text, hidden: false, last: false }]));
+    function editLine(twin, index, removed, ...added) {
+      gaps.delete(twin); // the source text no longer tells the whole story
+      const old = lines.get(twin).splice(index, removed, ...added);
       if (old[0]?.last) onStale(); // the rule it was hiding is needed again
     }
 
     const texts = new WeakMap(); // twin -> (rule -> its text after the last single update)
     // Mirrors one CSSOM edit in constant time. Returns false when the twin has to be rebuilt.
     function mirror(source, op, index) {
-      const twin = twins.get(source);
+      const twin = twins.get(source), before = arrivals;
       if (!twin) return false;
       try {
         if (op === 'u') {
-          const rule = source.cssRules[index], build = makeBuild(source), text = ruleText(rule, build) || NOTHING;
+          const rule = source.cssRules[index], build = makeBuild(source), line = makeLine(rule, build), { text } = line;
           if (build.lossy) return false;
           let known = texts.get(twin);
           if (!known) texts.set(twin, known = new WeakMap());
@@ -558,18 +574,23 @@
           known.set(rule, text);
           twin.deleteRule(index);
           twin.insertRule(text, index);
-          editLine(twin, index, 1, text);
+          editLine(twin, index, 1, line);
+          if (arrivals !== before) onStale();
           return true;
         }
-        const text = op === 'd' ? undefined : ruleText(source.cssRules[index], makeBuild(source)) || NOTHING;
-        if (op === 'd') twin.deleteRule(index); else twin.insertRule(text, index);
-        editLine(twin, index, op === 'd' ? 1 : 0, text);
+        if (op === 'd') { twin.deleteRule(index); editLine(twin, index, 1); }
+        else {
+          const line = makeLine(source.cssRules[index], makeBuild(source));
+          twin.insertRule(line.text, index);
+          editLine(twin, index, 0, line);
+          if (arrivals !== before) onStale(); // other rules were waiting for a variable of this one
+        }
         return twin.cssRules.length === source.cssRules.length;
       } catch { return false; }
     }
 
     return {
-      twinOf, hideRepeats, inlineBuild, mirror, prefetch, candidates,
+      twinOf, catchUp, hideRepeats, inlineBuild, mirror, prefetch, candidates,
       forget: (source) => twins.delete(source),
       settle: (key) => seen.add(key), // known already, do not ask again
       // Verdicts of inspect() in images.js. A null copy takes one back. True when a twin has to be built again.

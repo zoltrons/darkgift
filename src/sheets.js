@@ -30,16 +30,19 @@
   const converted = new Map(); // role + literal color -> dark color
 
   function convert(role, value) {
-    if (KEEP.test(value) || value.includes('var(--adm-')) return value;
-    if (DEFERRED.test(value)) return deferred(role, value);
     const key = role + value;
     let dark = converted.get(key);
-    if (dark === undefined) {
+    if (dark !== undefined) return dark;
+    if (KEEP.test(value) || value.includes('var(--adm-')) return value;
+    if (DEFERRED.test(value)) {
+      dark = deferred(role, value);
+      if (!value.startsWith('var(')) return dark; // the other forms depend on what is known about their variables
+    } else {
       const c = X.parseColor(value);
       dark = c ? X.serialize(X.roles[role](c)) : value;
-      if (converted.size >= 5000) converted.clear();
-      converted.set(key, dark);
     }
+    if (converted.size >= 5000) converted.clear();
+    converted.set(key, dark);
     return dark;
   }
 
@@ -81,7 +84,7 @@
     const c = channelColor(value);
     if (keep) make = () => value;
     else if (c) make = (role) => channels(role, c);
-    else if (isLiteral(value) || isColorVar(value)) make = (role) => convert(role, value);
+    else if (isLiteral(value) || isColorVar(value) || isUnknownVar(value)) make = (role) => convert(role, value);
     else if (/gradient|stops/i.test(name) || mapTokens(value, (t) => (isLiteral(t) ? '' : t)) !== value) {
       // Part of a gradient, such as Tailwind's "#fff var(--position)" and "var(--from), var(--to)".
       return `${twinName('b', name)}:${mapTokens(value, gradientToken)}${priority};`;
@@ -133,14 +136,30 @@
     return isLiteral(value) || isColorVar(value, depth + 1);
   }
 
+  // The sheet that declares it may still be loading. A counterpart nobody needs does no harm, a missing one would let
+  // the color of a weaker rule through.
+  function isUnknownVar(token, depth = 0) {
+    const name = varName(token);
+    if (!name || depth > 6) return false;
+    const value = varValues.get(name);
+    return value === undefined || isUnknownVar(value, depth + 1);
+  }
+
   // Longhands of a shorthand that contains var() read back empty; find the color in the shorthand text.
+  // Build tools write light-dark() as "var(--lightningcss-light, #fff)var(--lightningcss-dark, #000)". Only Blink knows
+  // which half counts, so such a value is one color.
+  const TOGGLE = /^var\(\s*--(?:lightningcss-light|csstools-light-dark-toggle)/;
   function pickColor(text, depth = 0) {
-    const tokens = splitTop(splitTop(text, /,/).pop() || '', /[\s/]/);
+    const last = (splitTop(text, /,/).pop() || '').trim();
+    if (TOGGLE.test(last)) return last;
+    const tokens = splitTop(last, /[\s/]/);
     const found = tokens.find(isLiteral) || tokens.find((t) => isColorVar(t));
     if (found) return found;
     if (tokens.length !== 1 || depth > 6) return null;
     const value = varValues.get(varName(tokens[0]));
-    return value === undefined ? tokens[0] : pickColor(value, depth + 1);
+    if (!value) return tokens[0];
+    const inner = pickColor(value, depth + 1);
+    return inner === value ? tokens[0] : inner; // the variable as a whole is the color, whatever it holds elsewhere
   }
   // CSSOM forgets a shorthand with var() as soon as a longhand after it overrides any part. Given the source
   // text, keep a copy of the value in a custom property next to it.
@@ -283,6 +302,24 @@
     return out + photo;
   }
 
+  // Blink looks rules up by the class, id, attribute or tag at the end of a selector. It finds none in "nav :is(.a, .b)"
+  // and tries such a rule on every element, so the twin says "nav .a, nav .b". An :is() counts as its most specific
+  // part, so all parts must be equally specific. After a combinator they must be single compounds, too.
+  const SIMPLE = /(#[\w-]+)|(\.[\w-]+|\[[\w-]+(?:[~|^$*]?="[^"\\]*")?\]|:(?:hover|focus|focus-visible|focus-within|active|visited|link|checked|disabled|first-child|last-child)(?![\w(-]))|([a-z][\w-]*)|\*|\s*[>+~]\s*|\s+/gi;
+  function specificity(selector) {
+    const n = [0, 0, 0];
+    const rest = selector.replace(SIMPLE, (all, id, name, tag) => { if (id) n[0]++; else if (name) n[1]++; else if (tag) n[2]++; return ''; });
+    return rest ? null : n.join();
+  }
+  const LAST_IS = /^([^]*[\s>+~])?:is\(([^]+)\)$/;
+  const quickSelector = (text) => (text.includes(':is(') ? splitTop(text, /,/).map((part) => {
+    const [, before = '', list] = LAST_IS.exec(part.trim()) || [];
+    if (!list) return part;
+    const ends = splitTop(list, /,/).map((end) => end.trim()), first = specificity(ends[0]);
+    return first && ends.every((end) => specificity(end) === first && !(before && /[\s>+~](?![^[]*\])/.test(end)))
+      ? ends.map((end) => before + end).join(', ') : part;
+  }).join(',') : text);
+
   const group = (head, rules, build) => { const body = ruleList(rules, build); return body && `${head}{${body}}`; };
   function ruleList(rules, build) {
     let out = '';
@@ -294,7 +331,7 @@
       build.rule = rule;
       const nested = rule.cssRules;
       const body = declarations(rule.style, build) + (nested.length ? ruleList(nested, build) : '');
-      return body && `${rule.selectorText}{${body}}`;
+      return body && `${quickSelector(rule.selectorText)}{${body}}`;
     }
     switch (rule.constructor.name) {
       case 'CSSNestedDeclarations': return declarations(rule.style, build);
@@ -359,9 +396,10 @@
         fetchCss(href).then((text) => {
           if (!text) return;
           entry.copy = parse(text);
-          for (const source of entry.users) twins.delete(source);
+          let stale = false;
+          for (const source of entry.users) if (source.href !== href || !fillGaps(source, entry.copy)) { twins.delete(source); stale = true; }
           entry.users.clear();
-          onStale();
+          if (stale) onStale();
         }).catch(() => {});
       }
       if (user && !entry.copy) entry.users.add(user);
@@ -427,13 +465,20 @@
       let twin = twins.get(source);
       if (!twin || twin.cssRules.length !== rules.length) {
         twin ||= new CSSStyleSheet();
-        const render = (list) => Array.from(list, (rule) => ruleText(rule, build) || NOTHING);
-        let text = render(rules);
-        if (build.lossy) {
+        const lossy = [];
+        const text = Array.from(rules, (rule, i) => {
+          build.lossy = false;
+          const dark = ruleText(rule, build) || NOTHING;
+          if (build.lossy) lossy.push(i);
+          return dark;
+        });
+        gaps.delete(twin);
+        if (lossy.length) {
           const copy = source.href ? prefetch(source.href, source)
             : source.ownerNode?.localName === 'style' ? parse(source.ownerNode.textContent) : null;
           // Different counts mean that CSSOM edits or imports moved the rules apart.
-          if (copy?.cssRules.length === rules.length) text = render(copy.cssRules);
+          if (copy?.cssRules.length === rules.length) for (const i of lossy) text[i] = ruleText(copy.cssRules[i], build) || NOTHING;
+          else if (!copy) gaps.set(twin, lossy);
         }
         twin.replaceSync(text.join('\n'));
         lines.set(twin, text.map((t) => ({ text: t, hidden: false, last: false })));
@@ -443,6 +488,27 @@
       const media = source.media.mediaText;
       if (twin.media.mediaText !== (media || 'not print')) twin.media.mediaText = media || 'not print';
       return twin;
+    }
+
+    // Rules that CSSOM could not tell in full, until the source text arrives. Only these are written again then:
+    // a new twin would cost another build and another style recalculation of the whole page.
+    const gaps = new WeakMap(); // twin -> indexes
+    function fillGaps(source, copy) {
+      const twin = twins.get(source), own = lines.get(twin), indexes = gaps.get(twin);
+      if (!indexes || !own || own.length !== copy.cssRules.length) return false;
+      gaps.delete(twin);
+      const build = makeBuild(source);
+      let changed = false;
+      for (const i of indexes) {
+        const text = ruleText(copy.cssRules[i], build) || NOTHING;
+        if (text === own[i].text) continue;
+        twin.deleteRule(i);
+        twin.insertRule(text, i);
+        editLine(twin, i, 1, text);
+        changed = true;
+      }
+      if (changed) onStale(); // the rules may repeat others now
+      return true;
     }
 
     // Bundlers copy shared rules into every chunk. Of equal rules only the last one can win, but Blink would match
@@ -472,6 +538,7 @@
     function editLine(twin, index, removed, text) {
       const own = lines.get(twin);
       if (!own) return;
+      if (!removed || text === undefined) gaps.delete(twin); // the indexes have moved
       const old = own.splice(index, removed, ...(text === undefined ? [] : [{ text, hidden: false, last: false }]));
       if (old[0]?.last) onStale(); // the rule it was hiding is needed again
     }
@@ -518,5 +585,5 @@
     };
   }
 
-  global.ADMSheets = { create, authoredBackground, declarations, convert, mapTokens, pickColor, keepShorthands, varValues, facts };
+  global.ADMSheets = { create, authoredBackground, declarations, convert, mapTokens, pickColor, quickSelector, keepShorthands, varValues, facts };
 })(globalThis);

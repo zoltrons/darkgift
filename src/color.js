@@ -190,7 +190,7 @@
     const rgb = `rgb(from ${color} var(--adm-${role}))`;
     return BOUND[role] ? `oklab(from ${rgb} ${BOUND[role]} a b)` : rgb; // oklch would drop the hue of near-grays
   };
-  const authoredCss = (value) => ROLE_RE.exec(value)?.[1] ?? null; // undoes roleCss
+  const authoredCss = (value) => /^var\(--adm-inline-(?:background-)?color,\s*(.*)\)$/s.exec(value)?.[1] ?? ROLE_RE.exec(value)?.[1] ?? null;
 
   // ---- parsing / serialisation ----
   const cache = new Map();

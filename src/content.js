@@ -50,24 +50,36 @@
   }
 
   const twins = S.create({
+    roots: () => roots.keys(),
     fetchCss: async (url) => (await send({ type: 'css', url }))?.text,
     onStale: () => { for (const root of roots.keys()) queueSync(root); },
-    restyle: (el) => markInline(el),
+    onCandidate: queueIcons,
+    restyle: (el) => { if (active && roots.has(el.getRootNode())) markInline(el); },
   });
-  const imageTypes = new Map(); // <img> url -> filter type
   const images = I.create({
-    doc, isActive: () => active, known: imageTypes,
-    learned: (url, type) => { imageTypes.set(url, type); if (/^https?:/.test(url) && url.length < 500) remember('img', url, type); },
+    doc, isActive: () => active,
+    known: (url) => saved.get('img ' + url)?.[2],
+    learned: (url, type) => { if (/^https?:/.test(url) && url.length < 500) remember('img', url, type); },
+    rootsFor: (key) => {
+      const matches = new Set();
+      for (const ref of twins.usersOf(key)) {
+        const source = ref.deref();
+        if (source) for (const root of owners(source)) matches.add(root);
+      }
+      return matches;
+    },
   });
 
   // Pictures of closed menus and other tabs are looked at when the visitor may have opened them.
-  let lookTimer = 0;
+  let lookTimer = 0, nextLook = 0;
   const lookAgain = () => {
     if (!active || lookTimer || !images.hidden.size) return;
     lookTimer = setTimeout(() => {
+      lookTimer = 0;
+      if (!active) return;
+      nextLook = Date.now() + 1000;
       images.inspect(images.hidden, onVerdict);
-      lookTimer = setTimeout(() => { lookTimer = 0; }, 1000);
-    }, 100);
+    }, Math.max(100, nextLook - Date.now()));
   };
   for (const type of ['click', 'pointerover', 'keyup']) doc.addEventListener(type, lookAgain, { capture: true, passive: true });
 
@@ -75,6 +87,8 @@
   const roots = new Map(); // Document or ShadowRoot -> MutationObserver
   const held = new WeakMap(); // root -> its sources and twins, so their wrappers outlive a garbage collection
   const pageSheets = (root) => root.adoptedStyleSheets.filter((s) => !ours.has(s));
+  const owners = (source) => source.ownerNode ? [source.ownerNode.getRootNode()]
+    : [...roots.keys()].filter((root) => held.get(root)?.[0].includes(source));
 
   function sync(root) {
     const adopted = pageSheets(root), sources = [...root.styleSheets, ...adopted], mine = [], local = [];
@@ -89,7 +103,10 @@
     twins.hideRepeats(local);
     const next = [...adopted, ...own, ...mine], current = root.adoptedStyleSheets;
     if (next.length !== current.length || next.some((s, i) => s !== current[i])) root.adoptedStyleSheets = next;
+    // A new component can display an icon we only saw in a hidden one.
+    if (root !== doc && sources.length > (held.get(root)?.[0].length || 0)) lookAgain();
     held.set(root, [sources, mine]);
+    if (root === doc && doc.readyState !== 'loading' && S.facts.schemes.size) recheckScheme();
     if (twins.candidates.size) queueIcons();
   }
 
@@ -105,9 +122,10 @@
   }
 
   let iconTimer = 0;
-  function queueIcons() {
+  function queueIcons(key) {
+    if (key && images.hidden.has(key)) return lookAgain();
     // Boxes are only meaningful once the page has laid out. After a first visit little is left to find out.
-    if (iconTimer || doc.readyState === 'loading') return;
+    if (!active || iconTimer || doc.readyState === 'loading') return;
     const later = visitedBefore ? (fn) => requestIdleCallback(fn, { timeout: 2000 }) : (fn) => setTimeout(fn, 50);
     iconTimer = later(() => {
       iconTimer = 0;
@@ -120,28 +138,35 @@
   // What was learned about this site's images, so that the next visit starts with it.
   const IMAGES_KEY = `adm:images:${location.origin}`, MAX_COPY = 64 * 1024, MAX_SAVED = 256 * 1024;
   const saved = new Map(); // kind + key -> [kind, key, copy]
+  let savedSize = 0;
   const today = Math.floor(Date.now() / 864e5), MAX_AGE = 7; // days until everything is looked at again
   let visitedBefore = false, rebuildTimer = 0, rebuiltOnce = false, saveTimer = 0, savedDay = today;
   function onVerdict(kind, key, copy, keep) {
     if (kind !== 'use' && twins.learn(kind, key, copy) && !rebuildTimer) rebuildTimer = setTimeout(() => { rebuildTimer = 0; rebuiltOnce = true; for (const root of roots.keys()) queueSync(root); }, rebuiltOnce ? 250 : 30);
-    if (key.length > 4000 || (copy !== null && !(keep && copy.length <= MAX_COPY))) return remember(kind, key, null);
-    // 'no' spares the next visit the same question. It holds nothing of the image, so it may always be kept.
+    if (!keep || key.length > 4000 || copy?.length > MAX_COPY) return remember(kind, key, null);
     remember(kind, key, copy ?? 'no');
   }
-  function remember(kind, key, copy) {
-    const id = kind + ' ' + key;
-    if (saved.get(id)?.[2] === copy || (copy === null && !saved.has(id))) return;
+  function forgetSaved(id) {
+    const [, key, copy] = saved.get(id);
+    savedSize -= key.length + copy.length + 20;
     saved.delete(id);
-    if (copy !== null) saved.set(id, [kind, key, copy]);
-    if (isSubframe || chrome.extension?.inIncognitoContext) return;
+  }
+  function remember(kind, key, copy, restoring = false) {
+    const id = kind + ' ' + key, old = saved.get(id);
+    if (old ? old[2] === copy : copy === null) return;
+    if (old) forgetSaved(id);
+    if (copy !== null) {
+      saved.set(id, [kind, key, copy]);
+      savedSize += key.length + copy.length + 20;
+      while (saved.size > 900 || savedSize > MAX_SAVED) forgetSaved(saved.keys().next().value);
+    }
+    if (restoring || isSubframe || chrome.extension?.inIncognitoContext) return;
     save(1000);
   }
   function save(delay) {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
-      let size = 0;
-      const list = [...saved.values()].slice(-900).reverse().filter(([, k, c]) => (size += k.length + c.length + 20) <= MAX_SAVED).reverse();
-      send({ type: 'remember-images', list: [['day', '', String(savedDay)], ...list] });
+      send({ type: 'remember-images', list: [['day', '', String(savedDay)], ...saved.values()] });
     }, delay);
   }
   function recallImages(list) {
@@ -151,12 +176,20 @@
     const fresh = today - savedDay < MAX_AGE;
     if (!fresh) { savedDay = today; save(2000); } // the new date counts even if every answer stays the same
     for (const [kind, key, copy] of list) {
-      if (kind === 'day' || (!fresh && (kind === 'img' || copy === 'no'))) continue;
-      if (fresh && (kind === 'bright' || kind === 'use')) twins.settle(key);
-      if (copy === 'no') { saved.set(kind + ' ' + key, [kind, key, copy]); continue; }
-      if (kind === 'img' ? !/^(?:[012]|neutral|vivid)$/.test(copy) : !/^(?:data:image\/svg\+xml;base64,[\w+/=]+)?$/.test(copy)) continue;
-      saved.set(kind + ' ' + key, [kind, key, copy]);
-      if (kind === 'img') imageTypes.set(key, copy); else twins.learn(kind, key, copy);
+      if (kind === 'day' || (!fresh && (kind === 'img' || kind === 'use' || copy === 'no'))) continue;
+      if (kind === 'use') {
+        // A copy can be too large to save or have been evicted before its marker.
+        const target = copy === 'sprite' ? key : key.slice(key.lastIndexOf(' ') + 1);
+        if (copy !== 'no' && !saved.get('icon ' + target)?.[2].startsWith('data:')) continue;
+        twins.settle(key);
+      } else if (kind === 'img') {
+        if (!/^(?:[012]|neutral|vivid)$/.test(copy)) continue;
+      } else {
+        if (copy !== 'no' && !/^(?:data:image\/svg\+xml;base64,[\w+/=]+)?$/.test(copy)) continue;
+        if (fresh && kind === 'bright') twins.settle(key);
+        if (copy !== 'no') twins.learn(kind, key, copy);
+      }
+      remember(kind, key, copy, true);
     }
   }
 
@@ -210,8 +243,9 @@
       // :where() keeps these as weak as the attribute itself.
       const parsed = X.parseColor(value.trim()), same = parsed && X.serialize(parsed);
       const rule = (selector, color) => { if (color !== value && color !== same && CSS.supports(prop, color)) hintSheet.insertRule(`:where(${selector}) { ${prop}: ${color}; }`, hintSheet.cssRules.length); };
-      rule(`[${name}="${value}"]${role === 'f' ? `:not([${BADGE_MARK}] *)` : ''}`, dark);
-      if (role === 'f' && parsed) rule(`[${PAPER_MARK}] [${name}="${value}"]`, S.convert('p', value.trim()));
+      const selector = `[${name}="${CSS.escape(value)}"]`;
+      rule(selector + (role === 'f' ? `:not([${BADGE_MARK}] *)` : ''), dark);
+      if (role === 'f' && parsed) rule(`[${PAPER_MARK}] ${selector}`, S.convert('p', value.trim()));
     }
   }
 
@@ -219,7 +253,7 @@
     if (!el.style) return; // an element of some other XML language
     const raw = el.getAttribute('style');
     const css = raw && INLINE_COLOR.test(raw) ? S.declarations(el.style, raw.includes('url(') ? twins.inlineBuild(el) : null, true) : '';
-    if (raw?.includes('!important') && INLINE_COLOR.test(raw)) wrapImportant(el);
+    if (raw?.includes('!') && INLINE_COLOR.test(raw)) wrapImportant(el);
     if (!css) return setMark(el, null);
     let id = inlineIds.get(css);
     if (!id) {
@@ -265,7 +299,8 @@
       const value = el.style.getPropertyValue(prop);
       if (!value || el.style.getPropertyPriority(prop) !== 'important') continue;
       const dark = S.convert(role, value);
-      if (dark !== value) el.style.setProperty(prop, X.roleCss(role, value), 'important');
+      // The inline fallback preserves the original while its sheet supplies the contrast-corrected pair.
+      if (dark !== value) el.style.setProperty(prop, `var(--adm-inline-${prop}, ${value})`, 'important');
       else if (X.authoredCss(value) === null) continue; // a clone arrives already wrapped
       if (!isWrapped.has(el)) { isWrapped.add(el); wrapped.add(new WeakRef(el)); }
     }
@@ -303,6 +338,7 @@
   }
 
   const isStyle = (el) => el.localName === 'style' || el.localName === 'link';
+  const containsStyle = (node) => isStyle(node) || (node.firstElementChild && node.querySelector('style, link'));
   function onMutations(root, records) {
     let styles = false, removed = false;
     const added = new Set();
@@ -315,7 +351,7 @@
         continue;
       }
       if (r.target.localName === 'style') styles = true;
-      for (const n of r.removedNodes) if (n.nodeType === 1) { removed = true; if (isStyle(n) || (n.firstElementChild && n.querySelector('style, link'))) styles = true; }
+      for (const n of r.removedNodes) if (n.nodeType === 1) { removed = true; if (containsStyle(n)) styles = true; }
       for (const n of r.addedNodes) if (n.nodeType === 1) added.add(n);
     }
     for (const n of added) {
@@ -331,15 +367,22 @@
     // Some CSS-in-JS libraries append to the text node of one <style>.
     if (el.localName === 'style') roots.get(root)?.observe(el, { characterData: true, subtree: true, childList: true });
     // A stylesheet from another origin has to be fetched again to be read; start while it is still loading.
-    else if (/\bstylesheet\b/i.test(el.rel) && el.href && !el.crossOrigin && new URL(el.href).origin !== location.origin) twins.prefetch(el.href);
+    else if (/\bstylesheet\b/i.test(el.rel) && !el.crossOrigin && URL.canParse(el.href) && new URL(el.href).origin !== location.origin) twins.prefetch(el.href);
   }
 
   let pruneTimer = 0;
   function queuePrune() {
     pruneTimer ||= setTimeout(() => {
       pruneTimer = 0;
+      const retained = new Set();
+      for (const root of roots.keys()) {
+        if (root === doc || root.host.isConnected) for (const sheet of pageSheets(root)) retained.add(sheet);
+      }
       for (const [root, observer] of roots) {
-        if (root !== doc && !root.host.isConnected) { observer.disconnect(); roots.delete(root); shadowsBefore = true; } // it may come back
+        if (root !== doc && !root.host.isConnected) {
+          releaseRoot(root, observer, retained);
+          shadowsBefore = true; // it may come back
+        }
       }
     }, 1000);
   }
@@ -353,13 +396,18 @@
   // ------------------------------------------------------------------ reports from page-hook.js
   // detail: an edit ("i3" inserted, "d3" deleted, "u3" updated), then "@n" for the nth adopted sheet of the document.
   doc.addEventListener('__adm_css', (e) => {
-    if (!active) return;
+    if (!active) return recheckScheme();
     const el = e.composedPath()[0], [, op, index, adopted] = /^(?:([idu])(\d+))?(?:@(\d+))?/.exec(String(e.detail || ''));
     const source = el !== doc ? el.sheet : adopted ? doc.adoptedStyleSheets[adopted] : null;
     if (source) {
-      if (ours.has(source) || (op && twins.mirror(source, op, +index))) return;
+      if (ours.has(source)) return;
+      if (op && twins.mirror(source, op, +index)) {
+        if (S.facts.schemes.size) recheckScheme();
+        return;
+      }
       twins.forget(source);
-      return queueSync(el === doc ? doc : el.getRootNode());
+      for (const root of owners(source)) queueSync(root);
+      return;
     }
     if (el !== doc) return;
     // A constructed sheet of some shadow root. With "#" its rule count changed, which sync() sees by itself.
@@ -370,6 +418,7 @@
   });
   doc.addEventListener('__adm_adopted', (e) => {
     const el = e.composedPath()[0];
+    if (!active && el === doc) return recheckScheme();
     const root = el === doc ? doc : hostShadow(el);
     if (root) queueSync(root);
   });
@@ -395,8 +444,23 @@
     doc.dispatchEvent(new Event('__adm_on'));
     withoutTransitions(() => {
       addRoot(doc);
-      doc.adoptedStyleSheets = [...doc.adoptedStyleSheets.filter((s) => s !== noTransitions), noTransitions];
+      if (doc.readyState !== 'loading') doc.adoptedStyleSheets = [...doc.adoptedStyleSheets.filter((s) => s !== noTransitions), noTransitions];
     });
+  }
+
+  function releaseRoot(root, observer, retained) {
+    observer.disconnect();
+    root.removeEventListener('load', onResource, true);
+    root.adoptedStyleSheets = root.adoptedStyleSheets.filter((s) => !ours.has(s) || s === noTransitions);
+    for (const el of root.querySelectorAll(`[${MARK}]`)) setMark(el, null);
+    for (const name of [I.ATTR, PAPER_MARK, BADGE_MARK]) for (const el of root.querySelectorAll(`[${name}]`)) el.removeAttribute(name);
+    if (retained) {
+      for (const el of root.querySelectorAll('[style]')) if (isWrapped.has(el)) unwrapImportant(el);
+      for (const source of held.get(root)?.[0] || []) if (!retained.has(source)) twins.forget(source);
+    }
+    images.removeFilter(root);
+    held.delete(root);
+    roots.delete(root);
   }
 
   function deactivate() {
@@ -404,17 +468,11 @@
     active = false;
     clearTimeout(pruneTimer); pruneTimer = 0;
     withoutTransitions(() => {
-      for (const [root, observer] of roots) {
-        observer.disconnect();
-        root.adoptedStyleSheets = root.adoptedStyleSheets.filter((s) => !ours.has(s) || s === noTransitions);
-        for (const el of root.querySelectorAll(`[${MARK}]`)) setMark(el, null);
-        for (const name of [I.ATTR, PAPER_MARK, BADGE_MARK]) for (const el of root.querySelectorAll(`[${name}]`)) el.removeAttribute(name);
-        root.getElementById(I.FILTER_ID)?.remove();
-      }
+      for (const [root, observer] of roots) releaseRoot(root, observer);
       for (const ref of wrapped) if (ref.deref()) unwrapImportant(ref.deref());
       wrapped.clear();
       isWrapped = new WeakSet();
-      roots.clear();
+      twins.reset();
     });
   }
 
@@ -432,6 +490,13 @@
 
   function apply(value) {
     if (!isSubframe && value !== appearance) send({ type: 'set-appearance', appearance: value, look: value === Light ? lookOf() : undefined });
+    if (value !== appearance) {
+      schemeObserver.disconnect();
+      if (value === E.Appearance.LightOnly || value === E.Appearance.SupportsDark) {
+        if (!active && wantDark()) doc.dispatchEvent(new Event('__adm_on'));
+        schemeObserver.observe(doc, { subtree: true, childList: true, characterData: true, attributeFilter: ['media', 'disabled', 'rel', 'href'] });
+      }
+    }
     appearance = value;
     if (wantDark() && appearance === Light) activate();
     else deactivate();
@@ -460,7 +525,7 @@
     for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) | 0;
     return 'l' + (hash >>> 0).toString(36);
   }
-  const THEME = /dark|light|theme|mode|night|color|scheme|contrast/i;
+  const THEME = /dark|light|theme|mode|night|color|scheme|contrast|background/i;
   const THEME_ATTRS = ['data-theme', 'data-color-mode', 'data-bs-theme', 'data-color-scheme', 'theme'];
   let judgedLook = null;
   function decideIfChanged() {
@@ -523,9 +588,23 @@
   let paperOnRoot = false;
 
   let themeTimer = 0, themeChanged = false;
+  function recheckScheme() {
+    if (stopped || !wantDark()) return;
+    judgedLook = null; // a sheet can stop matching without changing the recorded color-scheme text
+    scheduleTheme(true);
+  }
+  // Opting out disconnects the normal sheet observers. Watch for the opt-out disappearing.
+  const schemeObserver = new MutationObserver((records) => {
+    if (records.some((r) => r.type === 'characterData' ? r.target.parentNode?.localName === 'style'
+      : isStyle(r.target) || [...r.addedNodes, ...r.removedNodes].some(containsStyle))) recheckScheme();
+  });
   const themeObserver = new MutationObserver((records) => {
     const relevant = records.some((r) => {
-      if (r.type === 'childList') return [...r.addedNodes, ...r.removedNodes].some((n) => n.localName === 'meta' || n.localName === 'body');
+      if (r.type === 'childList') {
+        const nodes = [...r.addedNodes, ...r.removedNodes];
+        if (!active && (isStyle(r.target) || nodes.some(isStyle))) { judgedLook = null; return true; }
+        return nodes.some((n) => n.localName === 'meta' || n.localName === 'body');
+      }
       if (r.target.localName === 'meta') return true;
       const now = r.target.getAttribute(r.attributeName) || '', old = r.oldValue || '';
       if (r.attributeName !== 'class' && r.attributeName !== 'style') return now !== old;
@@ -533,16 +612,19 @@
       const a = words(now), b = words(old);
       return [...a.filter((w) => !b.includes(w)), ...b.filter((w) => !a.includes(w))].some((w) => THEME.test(w));
     });
+    scheduleTheme(relevant);
+  });
+  function scheduleTheme(relevant) {
     themeChanged ||= relevant;
     // Around loading, a class of any name may bring the dark background that a script left out at first.
     if (themeTimer || !(themeChanged || (S.facts.backgrounds && appearance !== Dark))) return;
     themeTimer = setTimeout(() => {
       themeTimer = 0;
-      if (!themeChanged && !hasDarkCanvas()) return;
+      if (stopped || (!themeChanged && !hasDarkCanvas())) return;
       themeChanged = false;
       watchTheme(); decideIfChanged();
     }, 200);
-  });
+  }
   function watchTheme() {
     const attrs = { attributes: true, attributeOldValue: true, attributeFilter: ['class', 'style', ...THEME_ATTRS] };
     themeObserver.disconnect();
@@ -615,6 +697,7 @@
   function onMessage(msg, sender, reply) {
     if (!msg || (sender?.id && sender.id !== chrome.runtime.id)) return;
     if (msg.type === 'status' && !isSubframe) reply({ appearance: appearance ?? (active ? Light : null), active });
+    else if (msg.type === 'supports') reply(CSS.supports(msg.condition));
     else if (msg.type === 'page-appearance' && isSubframe && Number.isInteger(msg.appearance)) {
       parentAppearance = msg.appearance;
       decide();
@@ -628,6 +711,7 @@
     if (!doc.documentElement || doc.documentElement === html) return;
     stopped = true;
     rootObserver.disconnect();
+    schemeObserver.disconnect();
     themeObserver.disconnect();
     osDark.removeEventListener('change', onPolicyChange);
     chrome.storage.onChanged.removeListener(onStorageChange);

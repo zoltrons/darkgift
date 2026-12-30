@@ -29,4 +29,7 @@ colors, and the browser does the rest. That keeps large pages fast.
 
 ## Build
 
+Run `bun test` for the unit tests. For the browser tests, install `playwright-core` in your test environment
+and run `CHROMIUM_PATH=/path/to/Helium bun test/lifecycle.mjs`. Releases run both suites from the committed files.
+
 `sh tools/pack.sh` creates a clean copy in `dist/`. `sh tools/release.sh` signs and publishes a version.

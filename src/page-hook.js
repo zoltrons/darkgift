@@ -1,6 +1,6 @@
 // MAIN-world hook: CSSOM edits and attachShadow() change styles without a DOM mutation, so report them to
-// content.js. Nothing is patched until the extension darkens the page. Event names are visible to the page.
-// shortcut: a rule.style reference saved earlier and edited later is not seen; add polling if a site needs it.
+// content.js. Installed when darkening a page or watching its color scheme. Event names are visible to the page.
+// shortcut: direct property assignments on a saved rule.style can be missed; add polling if a site needs it.
 (() => {
   'use strict';
   let installed = false;
@@ -16,8 +16,8 @@
     if (sheet.ownerNode?.isConnected) return tell(sheet.ownerNode, '__adm_css', edit);
     const n = adopted.call(document).indexOf(sheet);
     if (n >= 0) return tell(document, '__adm_css', `${edit}@${n}`);
-    if (!/^[id]/.test(edit)) return tell(document, '__adm_css');
-    // Adopted by shadow roots only, or by nobody yet: added and removed rules show in the rule count, once is enough.
+    // Only pure insertions can rely on a count. A deletion and insertion can cancel out.
+    if (!edit.startsWith('i')) return tell(document, '__adm_css');
     if (!counted) queueMicrotask(() => { counted = false; tell(document, '__adm_css', '#'); });
     counted = true;
   }
@@ -65,7 +65,7 @@
     const desc = Object.getOwnPropertyDescriptor(proto, name);
     if (!desc?.configurable || !desc.get) return;
     const next = { ...desc };
-    if (onGet) next.get = function () { const value = desc.get.call(this); onGet(this); return value; };
+    if (onGet) next.get = function () { const value = desc.get.call(this); return onGet(this, value) ?? value; };
     if (onSet && desc.set) next.set = function (value) { desc.set.call(this, value); onSet(this); };
     Object.defineProperty(proto, name, next);
   }
@@ -87,13 +87,55 @@
       }
     }
     wrapAccessor(CSSStyleRule.prototype, 'style', { onGet: watchRule, onSet: ruleChanged });
+    // A saved declaration can be edited long after the getter's check has run.
+    const edited = ({ parentRule }) => {
+      if (parentRule && !read.has(parentRule)) ruleChanged(parentRule);
+    };
+    for (const name of ['setProperty', 'removeProperty']) wrapMethod(CSSStyleDeclaration.prototype, name, edited);
+    wrapAccessor(CSSStyleDeclaration.prototype, 'cssText', { onSet: edited });
     wrapAccessor(CSSStyleRule.prototype, 'selectorText', { onSet: ruleChanged });
     wrapAccessor(StyleSheet.prototype, 'disabled', { onSet: changed });
+    const mediaOwners = new WeakMap();
+    for (const proto of [StyleSheet.prototype, CSSMediaRule.prototype, CSSImportRule.prototype]) {
+      wrapAccessor(proto, 'media', {
+        onGet: (owner, list) => { mediaOwners.set(list, owner); },
+        onSet: (owner) => changed(owner.parentStyleSheet || owner),
+      });
+    }
+    const mediaChanged = (list) => {
+      const owner = mediaOwners.get(list);
+      if (owner) changed(owner.parentStyleSheet || owner);
+      else tell(document, '__adm_css', '#');
+    };
+    wrapAccessor(MediaList.prototype, 'mediaText', { onSet: mediaChanged });
+    for (const name of ['appendMedium', 'deleteMedium']) wrapMethod(MediaList.prototype, name, mediaChanged);
     wrapAccessor(HTMLStyleElement.prototype, 'disabled', { onSet: (el) => changed(el.sheet) });
-    // The getter matters too: adoptedStyleSheets.push() never calls the setter.
+    // Array methods, index writes and length changes all write through the same live list.
+    const watched = new WeakMap(), pending = new Set();
+    function check(root) {
+      if (!pending.size) queueMicrotask(() => {
+        for (const root of pending) tell(root.host || document, '__adm_adopted');
+        pending.clear();
+      });
+      pending.add(root);
+    }
+    function watchList(root, list) {
+      if (!watched.has(list)) {
+        const changed = (op) => (target, key, value) => {
+          const ok = op(target, key, value);
+          if (ok) check(root);
+          return ok;
+        };
+        watched.set(list, new Proxy(list, {
+          set: changed(Reflect.set),
+          deleteProperty: changed(Reflect.deleteProperty),
+          defineProperty: changed(Reflect.defineProperty),
+        }));
+      }
+      return watched.get(list);
+    }
     for (const proto of [Document.prototype, ShadowRoot.prototype]) {
-      const check = (root) => queueMicrotask(() => tell(root.host || document, '__adm_adopted'));
-      wrapAccessor(proto, 'adoptedStyleSheets', { onGet: check, onSet: check });
+      wrapAccessor(proto, 'adoptedStyleSheets', { onGet: watchList, onSet: check });
     }
     wrapMethod(Element.prototype, 'attachShadow', (host) => {
       queueMicrotask(() => (host.isConnected ? tell(host, '__adm_shadow') : tell(document, '__adm_shadows')));

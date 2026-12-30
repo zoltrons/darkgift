@@ -6,36 +6,8 @@ const X = (typeof self !== 'undefined' ? self : globalThis).ADMColor;
 const MAX_BYTES = 4 * 1024 * 1024;
 const MAX_SVG_BYTES = 512 * 1024;
 const FETCH_TIMEOUT_MS = 10000;
-const tabAppearance = new Map();  // tabId -> top-frame PredominantPageAppearance
-const TAB_KEY = (tabId) => `adm:tab:${tabId}`;
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
-
-function setTabAppearance(tabId, appearance) {
-  tabAppearance.set(tabId, appearance);
-  chrome.storage?.session?.set({ [TAB_KEY(tabId)]: appearance }).catch(() => {});
-}
-function deleteTabAppearance(tabId) {
-  tabAppearance.delete(tabId);
-  chrome.storage?.session?.remove(TAB_KEY(tabId)).catch(() => {});
-}
-async function getTabAppearance(tabId) {
-  if (tabAppearance.has(tabId)) return tabAppearance.get(tabId);
-  try {
-    const stored = await chrome.storage?.session?.get(TAB_KEY(tabId));
-    const val = stored?.[TAB_KEY(tabId)];
-    if (val != null) { tabAppearance.set(tabId, val); return val; }
-  } catch {}
-  // Service worker may have restarted or missed an earlier set-appearance: ask frame 0 directly.
-  try {
-    const top = await chrome.tabs.sendMessage(tabId, { type: 'status' }, { frameId: 0 });
-    if (top && top.appearance != null) {
-      setTabAppearance(tabId, top.appearance);
-      return top.appearance;
-    }
-  } catch {}
-  return null;
-}
 
 function isSameOriginUrl(url, origin) {
   if (!origin || !/^https?:/i.test(url)) return false;
@@ -87,16 +59,6 @@ function isPrivateHost(rawHost) {
 function isPrivateUrl(url) {
   if (!/^https?:/i.test(url)) return false;
   try { return isPrivateHost(new URL(url).hostname); } catch { return true; }
-}
-
-if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved) {
-  chrome.tabs.onRemoved.addListener((tabId) => deleteTabAppearance(tabId));
-}
-if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
-  chrome.tabs.onUpdated.addListener((tabId, info) => {
-    // Only clear on actual top-level navigation (url present), not subresource/status churn.
-    if (info.status === 'loading' && info.url) deleteTabAppearance(tabId);
-  });
 }
 
 const ORIGINS_KEY = 'adm:origins';
@@ -161,7 +123,6 @@ function handleMessage(msg, sender, reply) {
   const tabId = sender?.tab?.id;
   if (msg.type === 'set-appearance' && tabId != null && sender.frameId === 0) {
     if (!Number.isInteger(msg.appearance) || msg.appearance < 0 || msg.appearance > 4) return false;
-    setTabAppearance(tabId, msg.appearance);
     chrome.tabs?.sendMessage?.(tabId, { type: 'page-appearance', appearance: msg.appearance }).catch(() => {});
     // Unknown means dark mode is off. Keep the last known page appearance.
     if (msg.appearance && !msg.early && !sender.tab.incognito && sender.origin && sender.origin !== 'null') {
@@ -171,7 +132,8 @@ function handleMessage(msg, sender, reply) {
     return false;
   }
   if (msg.type === 'get-appearance' && tabId != null) {
-    getTabAppearance(tabId).then((appearance) => reply({ appearance })).catch(() => reply({ appearance: null }));
+    chrome.tabs.sendMessage(tabId, { type: 'status' }, { frameId: 0 })
+      .then((top) => reply({ appearance: top?.appearance ?? null }), () => reply({ appearance: null }));
     return true;
   }
   if (msg.type === 'remember-images') {
@@ -179,7 +141,8 @@ function handleMessage(msg, sender, reply) {
     return false;
   }
   if (msg.type === 'css') {
-    fetchCss(msg.url, isPrivateUrl(sender?.url || '')).then((text) => reply({ text }), () => reply(null));
+    const supports = (condition) => chrome.tabs.sendMessage(tabId, { type: 'supports', condition }, { documentId: sender.documentId });
+    fetchCss(msg.url, isPrivateUrl(sender?.url || ''), supports).then((text) => reply({ text }), () => reply(null));
     return true;
   }
   if (msg.type !== 'classify') return false;
@@ -262,33 +225,83 @@ async function readLimited(body, limit) {
   }
 }
 
-// Text of a stylesheet with its imports inlined. No cookies, only text/css, no private hosts from public
-// pages: nothing a page could not have fetched from a server of its own.
+// Only the leading statements of a sheet can be imports. Quoted CSS is opaque, even inside supports().
 const MAX_CSS_BYTES = 8 * 1024 * 1024;
-const IMPORT_RE = /@import\s+(?:url\(\s*)?["']?([^"')\s;]+)["']?\s*\)?([^;]*);/gi;
-async function fetchCss(url, senderIsPrivate, depth = 0) {
-  if (typeof url !== 'string' || !/^https?:/i.test(url) || (!senderIsPrivate && isPrivateUrl(url))) return '';
-  const res = await fetch(url, { credentials: 'omit', cache: 'force-cache', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-  if (!res.ok || !/^text\/css\b/i.test(res.headers.get('content-type') || '') || (!senderIsPrivate && isPrivateUrl(res.url || url))) {
-    res.body?.cancel().catch(() => {});
-    return '';
+const IMPORT_RE = /\s*@import(?=\s|["'])\s*(?:"([^"]+)"|'([^']+)'|url\(\s*(?:"([^"]+)"|'([^']+)'|([^"')\s]+))\s*\))\s*(?:(layer)(?:\(([\w.-]+)\))?\s*)?((?:[^;"'{}]|"[^"]*"|'[^']*')*);/iy;
+async function conditionalImport(load, layer, name, conditions, supports) {
+  const start = /^supports\(/i.exec(conditions);
+  let test = '';
+  if (start) {
+    let depth = 1, i = start[0].length, quote = '';
+    for (; depth && i < conditions.length; i++) {
+      const ch = conditions[i];
+      if (ch === '\\') i++;
+      else if (quote) { if (ch === quote) quote = ''; }
+      else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '(') depth++;
+      else if (ch === ')') depth--;
+    }
+    if (depth) return '';
+    test = conditions.slice(start[0].length - 1, i);
+    if (!await supports(test)) return '';
+    conditions = conditions.slice(i);
   }
-  const buf = await readLimited(res.body, MAX_CSS_BYTES);
-  const base = res.url || url;
-  // The text leaves its file, so relative image addresses have to become absolute here.
-  const text = (buf ? decoder.decode(buf) : '').replace(/\/\*[^]*?\*\//g, '')
-    .replace(/(?<!@import\s+)\burl\(\s*(["']?)(?!data:|#)([^"')]+)\1\s*\)/gi, (all, _quote, href) => {
-      try { return `url("${new URL(href.trim(), base).href}")`; } catch { return all; }
+  let css = await load();
+  if (!css) return '';
+  if (layer) css = `@layer ${name || ''}{${css}}`;
+  if (test) css = `@supports ${test}{${css}}`;
+  return conditions.trim() ? `@media ${conditions.trim()}{${css}}` : css;
+}
+
+async function fetchCss(url, senderIsPrivate, supports) {
+  const files = new Map();
+  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  let bytesLeft = MAX_CSS_BYTES, remaining = MAX_CSS_BYTES, imports = 256;
+  async function download(href) {
+    const res = await fetch(href, { credentials: 'omit', redirect: 'error', cache: 'force-cache', signal });
+    if (!res.ok || !/^text\/css\s*(?:;|$)/i.test(res.headers.get('content-type') || '') || (!senderIsPrivate && isPrivateUrl(res.url || href))) {
+      res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const buf = await readLimited(res.body, bytesLeft);
+    if (!buf) { bytesLeft = 0; return null; }
+    bytesLeft -= buf.byteLength;
+    return decoder.decode(buf).replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\/\*[^]*?\*\/|\burl\(\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^"')]+)\s*\)/gi, (all, token) => {
+      if (all.startsWith('/*')) return '';
+      if (!token) return all;
+      const path = token.trim().replace(/^["']|["']$/g, '');
+      if (!path || /^(?:data:|#)/i.test(path)) return all;
+      try { return `url("${new URL(path, href).href}")`; } catch { return all; }
     });
-  if (depth >= 3) return text;
-  const imports = await Promise.all([...text.matchAll(IMPORT_RE)].map(async ([, href, conditions]) => {
-    const css = await fetchCss(new URL(href, base).href, senderIsPrivate, depth + 1).catch(() => '');
-    const layer = /\blayer(?:\(([^)]*)\))?/i.exec(conditions);
-    const media = conditions.replace(/\b(?:layer|supports)(?:\([^)]*\))?/gi, '').trim();
-    const layered = layer ? `@layer ${layer[1] || ''}{${css}}` : css;
-    return media ? `@media ${media}{${layered}}` : layered;
-  }));
-  return imports.join('\n') + text.replace(IMPORT_RE, '');
+  }
+  async function expand(href, parents) {
+    if (typeof href !== 'string' || !/^https?:/i.test(href) || (!senderIsPrivate && isPrivateUrl(href)) || parents.includes(href)) return null;
+    if (!files.has(href)) {
+      if (files.size >= 64 || bytesLeft <= 0) return null;
+      files.set(href, await download(href).catch(() => null));
+    }
+    const text = files.get(href);
+    if (text === null) return null;
+    // Repeated imports share a download but still expand at each position in the cascade.
+    if ((remaining -= text.length) < 0) return null;
+    const parts = [], prefix = /\s*@(charset\s+"[^"]*"|layer\s+[\w.,\s-]+);/iy;
+    let pos = 0;
+    while (true) {
+      prefix.lastIndex = IMPORT_RE.lastIndex = pos;
+      const statement = prefix.exec(text);
+      if (statement) { parts.push(statement[0]); pos = prefix.lastIndex; continue; }
+      const match = IMPORT_RE.exec(text);
+      if (!match) break;
+      pos = IMPORT_RE.lastIndex;
+      const [, a, b, c, d, e, layer, name, conditions] = match, path = a || b || c || d || e;
+      if (parents.length >= 3 || imports-- <= 0 || !URL.canParse(path, href)) continue;
+      // Spend both budgets in stylesheet order so network timing cannot select the winning rules.
+      const load = () => expand(new URL(path, href).href, [...parents, href]);
+      parts.push(await conditionalImport(load, layer, name, conditions, supports));
+    }
+    return parts.join('\n') + text.slice(pos);
+  }
+  return expand(url, []);
 }
 
 // The part of a background image that fills its box, in image pixels, or null when the box shows through.
@@ -370,8 +383,9 @@ async function classify({ url, kind, box, referrer }, sameOrigin = false, sender
     if (/<!ENTITY\b/i.test(text)) return { type: 0 }; // XML entity expansion / XXE defense-in-depth
     const [w, h] = svgSize(text);
     // shouldInvertSVGImage: monochrome SVGs are adjusted like page content (neutralize), colourful ones kept.
-    const adjust = !svgSuitsDark(text) && !svgIsColorful(text) && !svgPaintsOpaqueBackdrop(text);
-    result = { svg: true, type: !adjust ? 0 : [...svgPaints(text)].some(X.isVivid) ? 'vivid' : 'neutral', w, h };
+    const paints = [...svgPaints(text)];
+    const adjust = !svgSuitsDark(paints) && !svgIsColorful(paints) && !svgPaintsOpaqueBackdrop(text);
+    result = { svg: true, type: !adjust ? 0 : paints.some(X.isVivid) ? 'vivid' : 'neutral', w, h };
   } else {
     const bitmap = await createImageBitmap(new Blob([buf], { type: type || 'image/png' }));
     try {
@@ -514,9 +528,9 @@ function* svgPaints(text) {
 }
 // WebCore::isColorfulSVGRoot / computeIsSVGColorful: returns true only when >= 4 distinct 8-bit hued
 // colours (OKLCH chroma >= 0.05) appear in the SVG.
-function svgIsColorful(text) {
+function svgIsColorful(paints) {
   const hued = new Set();
-  for (const c of svgPaints(text)) {
+  for (const c of paints) {
     if (X.isHued(c)) hued.add(X.q8(c));
     if (hued.size >= 4) return true;
   }
@@ -524,8 +538,8 @@ function svgIsColorful(text) {
 }
 // Drawings that already work on a dark page: light or clearly colored ones, and badges that put light shapes on
 // a dark one of their own. Shapes without any paint are black, so no paint at all means dark.
-function svgSuitsDark(text) {
-  const paints = [...svgPaints(text)], lum = X.relativeLuminance;
+function svgSuitsDark(paints) {
+  const lum = X.relativeLuminance;
   return paints.length > 0 && (paints.every(X.suitsDark) || (!X.suitsDark(paints[0]) && paints.some((c) => lum(c) > 0.8)));
 }
 // The first painted child (unwrapping <g>/<a>) is an axis-aligned rectangle covering the viewBox with an opaque fill.
@@ -604,5 +618,6 @@ function base64(buf) {
 
 (typeof self !== 'undefined' ? self : globalThis).ADMBackground = {
   classify, rememberImages, coveredCrop, fetchCss, handleMessage, isSameOriginUrl, isPrivateHost,
-  svgIsColorful, svgSuitsDark, svgPaintsOpaqueBackdrop,
+  svgIsColorful: (text) => svgIsColorful(svgPaints(text)),
+  svgSuitsDark: (text) => svgSuitsDark([...svgPaints(text)]), svgPaintsOpaqueBackdrop,
 };

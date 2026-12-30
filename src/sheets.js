@@ -251,6 +251,7 @@
   // Every question to CSSOM leaves JavaScript, so ask only what the declaration at hand needs.
   function declarations(style, build = null, inline = false) {
     let out = '', photo = '', borders = '', triangle = null, buttons = null;
+    let foreground, surface;
     // A light line on a dark box of its own, such as a search field in a black bar, was made to be seen there.
     const isLitLine = (value) => {
       const line = isLiteral(value) && X.parseColor(value);
@@ -259,6 +260,7 @@
       return !!box && box[3] === 1 && X.relativeLuminance(box) < 0.05;
     };
     const force = (prop) => (inline || style.getPropertyPriority(prop) ? '!important' : '');
+    const target = (prop) => inline && style.getPropertyPriority(prop) ? `--adm-inline-${prop}` : prop;
     for (let i = 0, n = style.length; i < n; i++) {
       const prop = style[i];
       let role = ROLE[prop];
@@ -274,7 +276,8 @@
         }
         continue;
       }
-      if (inline && style.getPropertyPriority(prop)) continue;
+      const important = inline && style.getPropertyPriority(prop);
+      if (important && prop !== 'color' && prop !== 'background-color') continue;
       let value;
       if (PHYSICAL_BORDER.has(prop)) {
         if (borders === 'done') continue;
@@ -300,12 +303,30 @@
         }
       } else if (prop === 'stroke' && isGridLine(style.getPropertyValue(prop).trim(), build?.rule)) role = 'l';
       if (prop === 'background-color' && build?.rule && facts.backgrounds?.length < MAX_FACTS) facts.backgrounds.push([build.rule, style]);
-      value ||= valueFor(role, prop, style, build);
+      if (important) {
+        const raw = style.getPropertyValue(prop);
+        if (!raw) continue;
+        value = convert(role, X.authoredCss(raw) ?? raw);
+      } else value ||= valueFor(role, prop, style, build);
       if (!value) continue;
+      if (prop === 'color') foreground = value;
+      if (prop === 'background-color' && role === 'b') surface = value;
       // An inline picture needs no rule of its own unless something about it changes.
-      if (!inline || prop !== 'background-image' || build?.replaced || /gradient\(/.test(value)) out += `${prop}:${value}${force(prop)};`;
+      if (!inline || prop !== 'background-image' || build?.replaced || /gradient\(/.test(value)) out += `${important ? target(prop) : prop}:${value}${force(prop)};`;
       // Text on this image was dark and is light now, so the image is multiplied with a gray underneath it.
       if (prop === 'background-image' && build?.isBright(value)) photo = `background-blend-mode:multiply${force(prop)};background-color:#666${force(prop)};`;
+    }
+    // A brightened color can still disappear on a saturated surface from the same rule.
+    if (foreground?.startsWith('rgb(') && surface?.startsWith('rgb(')) {
+      const fg = X.parseColor(foreground), bg = X.parseColor(surface);
+      const luminance = (c) => X.relativeLuminance(c.map((v) => Math.round(v * 255) / 255));
+      if (fg?.[3] === 1 && bg?.[3] === 1 && luminance(fg) + 0.05 < 4.5 * (luminance(bg) + 0.05)) {
+        out += `${target('color')}:white${force('color')};`;
+        if (luminance(bg) > 0.182) {
+          const darker = X.serialize([bg[0] * 0.9, bg[1] * 0.9, bg[2] * 0.9, 1]);
+          out += `${target('background-color')}:${darker}${force('background-color')};`;
+        }
+      }
     }
     return out + photo;
   }
@@ -383,8 +404,8 @@
 
   // fetchCss(url) resolves to the text of a stylesheet the page may not read; onStale() asks for a new sync.
   // restyle(el) renews the rule of an element whose own style="" uses a picture.
-  function create({ fetchCss, onStale, restyle }) {
-    const twins = new WeakMap();   // source sheet -> twin
+  function create({ fetchCss, onStale, restyle, onCandidate, roots }) {
+    let twins = new WeakMap();   // source sheet -> twin
     const fetched = new Map();     // href -> { copy: readable sheet or null, users: sources to rebuild on arrival }
     const icons = new Map();       // absolute url -> replacement data URL, or selector + url -> one for the part of a sprite that this rule shows
     const candidates = new Map();  // selector + url -> { key, selector, url, ... } still to be looked at
@@ -399,16 +420,18 @@
     }
     function prefetch(href, user = null) {
       let entry = fetched.get(href);
-      if (!entry) {
+      if (entry?.retryAt > Date.now()) return null;
+      if (!entry || entry.retryAt) {
         fetched.set(href, entry = { copy: null, users: new Set() });
+        const failed = () => { entry.users.clear(); entry.retryAt = Date.now() + 30000; };
         fetchCss(href).then((text) => {
-          if (!text) return;
+          if (text == null) return failed();
           entry.copy = parse(text);
           let stale = false;
           for (const source of entry.users) if (source.href !== href || !fillGaps(source, entry.copy)) { twins.delete(source); stale = true; }
           entry.users.clear();
           if (stale) onStale();
-        }).catch(() => {});
+        }).catch(failed);
       }
       if (user && !entry.copy) entry.users.add(user);
       return entry.copy;
@@ -437,6 +460,7 @@
             seen.add(key);
             const own = (name) => build.rule.style.getPropertyValue(name).trim();
             candidates.set(key, { key, selector, url: href, position: own('background-position'), size: own('background-size'), repeat: own('background-repeat') });
+            onCandidate();
           }
           if (copy) return `url("${copy}")`;
           return `url("${href}")`;
@@ -446,7 +470,21 @@
     }
 
     // For style="" of one element. Such pictures are known by their address alone.
-    const inlineUsers = new Map(); // key -> WeakRefs of elements
+    const inlineUsers = new Map(); // key -> pending image check
+    function* elements() {
+      if (this.refs) {
+        for (const ref of this.refs) {
+          const el = ref.deref();
+          if (el?.isConnected) yield el;
+        }
+        return;
+      }
+      // For a widely shared background, rescan its users instead of retaining an unbounded list.
+      for (const root of roots()) for (const el of root.querySelectorAll('[style*="url("]')) {
+        const tokens = el.style?.backgroundImage?.match(TOKEN);
+        if (tokens?.some(t => /^url\(/i.test(t) && absolute(t, document.baseURI) === this.url)) yield el;
+      }
+    }
     let inlineLeft = 100;          // pictures looked at per page, or a long feed would download each one twice
     function inlineBuild(el) {
       const build = {
@@ -457,9 +495,18 @@
           if (!href) return token;
           const key = 'style ' + href, copy = bright.get(key);
           if (copy) build.replaced = true;
-          if (!seen.has(key) && inlineLeft > 0) { inlineLeft--; seen.add(key); candidates.set(key, { key, el: new WeakRef(el), url: href }); }
-          const list = inlineUsers.get(key) || [];
-          if (list.length < 200 && !list.some((ref) => ref.deref() === el)) inlineUsers.set(key, [...list, new WeakRef(el)]);
+          if (!seen.has(key) && inlineLeft > 0) {
+            inlineLeft--; seen.add(key);
+            const use = { key, url: href, refs: [], elements };
+            inlineUsers.set(key, use);
+            candidates.set(key, use);
+          }
+          const use = inlineUsers.get(key);
+          if (use && !use.refs?.some((ref) => ref.deref() === el)) {
+            if (use.refs?.length === 200) use.refs = null;
+            use.refs?.push(new WeakRef(el));
+            onCandidate(key);
+          }
           return `url("${copy || href}")`;
         },
       };
@@ -599,16 +646,20 @@
 
     return {
       twinOf, catchUp, hideRepeats, inlineBuild, mirror, prefetch, candidates,
+      usersOf: (key) => users.get(key) || [],
       forget: (source) => twins.delete(source),
+      reset: () => { twins = new WeakMap(); },
       settle: (key) => seen.add(key), // known already, do not ask again
       // Verdicts of inspect() in images.js. A null copy takes one back. True when a twin has to be built again.
       learn(kind, key, copy) {
+        const pending = inlineUsers.get(key);
+        if (pending) inlineUsers.delete(key);
         const known = kind === 'icon' ? icons : bright;
         if (copy === null ? !known.has(key) : known.get(key) === copy) return false;
         if (copy === null) known.delete(key); else known.set(key, copy);
         const stale = users.get(key) || [];
         for (const ref of stale) twins.delete(ref.deref() || {});
-        for (const ref of inlineUsers.get(key) || []) if (ref.deref()?.isConnected) restyle(ref.deref());
+        if (pending) for (const el of pending.elements()) restyle(el);
         return stale.length > 0;
       },
     };

@@ -14,9 +14,9 @@
 
   const whenIdle = (fn) => requestIdleCallback(fn, { timeout: 1000 });
 
-  // known: url -> filter type from an earlier visit; learned(url, type) reports new ones.
-  function create({ doc, isActive, known, learned }) {
+  function create({ doc, isActive, known, learned, rootsFor }) {
     const verdicts = new Map(); // kind|url -> Promise of the classification
+    const filters = new WeakMap();
     let canvas = null;
 
     function classifyLocally(img) {
@@ -41,7 +41,7 @@
         return res;
       });
       if (verdicts.size >= MAX_VERDICTS) verdicts.delete(verdicts.keys().next().value);
-      verdicts.set(key, result);
+      if (key.length <= 4000) verdicts.set(key, result);
       return result;
     }
 
@@ -51,17 +51,24 @@
       const svg = doc.importNode(new DOMParser().parseFromString(`<svg xmlns="http://www.w3.org/2000/svg"><filter id="${FILTER_ID}" color-interpolation-filters="sRGB">${X.KEEP_VIVID}</filter></svg>`, 'image/svg+xml').documentElement, true);
       svg.style.display = 'none';
       (root.body || root.documentElement || root).append(svg); // React 18 renders the whole page again over a stranger in <html>
+      filters.set(root, svg);
+    }
+    function removeFilter(root) {
+      filters.get(root)?.remove();
+      filters.delete(root);
     }
 
     async function apply(img, rect) {
       const url = img.currentSrc || img.src;
       let type = 0;
       if (url && invertibleSize(rect)) {
-        type = known.get(url);
+        type = known(url);
         if (type === undefined) {
           await new Promise(whenIdle); // decoding and counting pixels can wait for the page
-          type = String((await verdict('img', url, img))?.type || 0);
-          learned(url, type);
+          if (!isActive() || url !== (img.currentSrc || img.src)) return;
+          const result = await verdict('img', url, img);
+          type = result?.type || 0;
+          if (result?.keep && !result.noStore) learned(url, String(type));
         }
         if (type === '0') type = 0;
       }
@@ -82,11 +89,24 @@
     // Called again on every load event, so a new source is judged again.
     const check = (img) => { near.unobserve(img); near.observe(img); };
 
-    const visible = (selector) => {
+    const hasText = (e) => /\S/.test(e.textContent) && !/^-\d{3,}/.test(getComputedStyle(e).textIndent);
+    const visible = (use) => {
+      if (use.elements) {
+        for (const el of use.elements()) if (hasText(el) && el.getClientRects().length) return [el];
+        return [];
+      }
       try {
         // Pseudo-elements have no box to measure, states may not apply right now: look at the element itself.
-        const plain = selector.replace(/::?(?:before|after|hover|focus(?:-visible|-within)?|active|visited|link)\b/g, '');
-        return [...doc.querySelectorAll(plain)].slice(0, 40).filter((el) => el.getClientRects().length).slice(0, 8);
+        const plain = use.selector.replace(/::?(?:before|after|hover|focus(?:-visible|-within)?|active|visited|link)\b/g, '');
+        const els = [];
+        for (const root of rootsFor(use.key)) {
+          const matches = root.querySelectorAll(plain);
+          for (let i = 0; i < Math.min(matches.length, 40); i++) {
+            if (matches[i].getClientRects().length) els.push(matches[i]);
+            if (els.length === 8) return els;
+          }
+        }
+        return els;
       } catch { return []; }
     };
 
@@ -136,34 +156,39 @@
       for (const [key, use] of [...candidates]) { // a copy, because candidates may be the hidden list itself
         if (!left--) break;
         candidates.delete(key);
-        if (/^data:/.test(use.url) && use.url.length > 1e6) continue;
-        const els = use.el ? [use.el.deref()].filter((e) => e?.getClientRects().length) : visible(use.selector), el = els[0];
+        if (/^data:/.test(use.url) && use.url.length > 1e6) {
+          if (use.elements) found('bright', key, null);
+          continue;
+        }
+        const els = visible(use), el = els[0];
         if (!el) {
           use.tries = (use.tries || 0) + 1;
           if (use.tries <= MAX_TRIES) hidden.set(key, use);
+          else if (use.elements) found('bright', key, null);
           continue;
         }
         const pseudo = /:(?:before|after)\b/.exec(use.selector)?.[0];
-        const hasText = (e) => /\S/.test(e.textContent) && !/^-\d{3,}/.test(getComputedStyle(e).textIndent);
         const texts = pseudo ? [] : els.filter(hasText);
         if (texts.length) {
           // One rule can put different parts of a sprite behind different elements: only act when all agree.
           Promise.all(texts.map((e) => verdict('tone', use.url, null, paintedBox(e, use)))).then((all) => {
-            if (all.every(Boolean)) found('bright', key, all.every((res) => res.bright) ? all[0].dataUrl || '' : null, all[0].keep);
+            if (all.every(Boolean)) found('bright', key, all.every((res) => res.bright) ? all[0].dataUrl || '' : null, all.every((res) => res.keep));
+            else if (use.elements) found('bright', key, null);
           });
         } else if (use.selector && (pseudo || invertibleSize(el.getBoundingClientRect()))) {
           verdict('bg', use.url).then(async (res) => { if (!res) return;
             const parts = res.dataUrl ? await Promise.all(els.map((e) => partOf(e, use, pseudo))) : [];
-            const sprite = parts.includes('light') && !parts.includes('unknown') ? await verdict('sprite', use.url) : null;
+            const needsSprite = parts.includes('light') && !parts.includes('unknown');
+            const sprite = needsSprite ? await verdict('sprite', use.url) : null;
             found('icon', use.url, res.dataUrl || null, res.keep);
-            found('icon', key, sprite?.dataUrl || null, res.keep);
-            found('use', key, null); // answered for this rule only: elsewhere the same picture may lie under text
+            found('icon', key, sprite?.dataUrl || null, sprite?.keep);
+            found('use', key, sprite?.dataUrl ? 'sprite' : res.dataUrl ? 'icon' : 'no', res.keep && (!needsSprite || sprite?.keep));
           });
         }
       }
     }
 
-    return { check, inspect, hidden };
+    return { check, inspect, hidden, removeFilter };
   }
 
   global.ADMImages = { create, ATTR, FILTER_ID };

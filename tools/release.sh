@@ -16,12 +16,15 @@ stop() { echo "release: $1" >&2; exit 1; }
 git fetch -q origin && [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || stop "push main first"
 gh release view "v$VERSION" --repo "$REPO" >/dev/null 2>&1 && stop "v$VERSION exists already, raise the version"
 [ "$(openssl rsa -in "$KEY" -pubout -outform DER 2>/dev/null | shasum -a 256 | cut -c1-32 | tr 0-9a-f a-p)" = "$ID" ] || stop "this is not the Darkgift key"
-[ ! -d test ] || bun test
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/src" "$tmp/out"
 git archive HEAD | tar -x -C "$tmp/src" # what is committed, not what lies around here
+for suite in test/color.test.js test/modules.test.js test/lifecycle.mjs; do
+  [ -f "$tmp/src/$suite" ] || stop "missing $suite"
+done
+(cd "$tmp/src" && bun test test/color.test.js test/modules.test.js && CHROMIUM_PATH="$BROWSER" bun test/lifecycle.mjs)
 sh "$tmp/src/tools/pack.sh"
 "$BROWSER" --headless --no-first-run --user-data-dir="$tmp/profile" --pack-extension="$tmp/src/dist" --pack-extension-key="$KEY" >/dev/null 2>&1 || true
 [ -s "$tmp/src/dist.crx" ] || stop "the browser did not make a crx"

@@ -34,7 +34,7 @@
     return value;
   }
   // [selector, authored value] of the declarations that can tell how the page's canvas was meant to look.
-  const facts = { schemes: new Map(), backgrounds: [] };
+  const facts = { schemes: new Map(), backgrounds: [], whiteFills: new Set() };
   const MAX_FACTS = 20000;
   const converted = new Map(); // role + literal color -> dark color
 
@@ -211,7 +211,14 @@
   }
 
   const isThin = (size) => /px$/.test(size) && parseFloat(size) > 0 && parseFloat(size) <= 4;
-  const isWhite = (value) => X.parseColor(value)?.every((v) => v === 1);
+  const isWhite = (value) => !!value && !!X.parseColor(value)?.every((v) => v === 1);
+  const BG_VAR_NAME = /^--(?:[\w-]*[-_])?(?:background|bg|surface)(?:[-_][\w-]*)?$/i;
+  const isBgVar = (value) => /^var\(/i.test(value) && BG_VAR_NAME.test(varName(value) || '');
+  const isLightGray = (value) => {
+    const c = X.parseColor(value);
+    return !!c && !isWhite(value) && X.relativeLuminance(c) >= X.C.LUM_THRESHOLD
+      && Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]) <= 0.2;
+  };
 
   // A box without size draws a triangle with one colored border between transparent ones. Small ones are menu
   // carets and act like text, large ones are the tips of speech bubbles and act like the surface they extend.
@@ -302,6 +309,19 @@
           if (isWhite(own)) value = own; else role = 'l';
         }
       } else if (prop === 'stroke' && isGridLine(style.getPropertyValue(prop).trim(), build?.rule)) role = 'l';
+      else if (prop === 'fill' || prop === 'stroke') {
+        const own = style.getPropertyValue(prop).trim();
+        if (prop === 'fill' && !inline && build?.rule && facts.whiteFills.size < 200 && isWhite(own) && !/^\s*(?::root|\*)\s*$/.test(build.rule.selectorText)) {
+          facts.whiteFills.add(build.rule.selectorText);
+        }
+        if (prop === 'fill' && isBgVar(own)) role = 'b';
+        else {
+          // A non-white light-gray SVG shape with an explicit stroke (such as a gauge or diagram segment) belongs to
+          // the light page canvas and flips together with its outline.
+          const fillVal = style.getPropertyValue('fill').trim(), strokeVal = style.getPropertyValue('stroke').trim();
+          if (fillVal && strokeVal && !KEEP.test(strokeVal) && !DEFERRED.test(own) && !isWhite(strokeVal) && isLightGray(fillVal)) role = 'p';
+        }
+      }
       if (prop === 'background-color' && build?.rule && facts.backgrounds?.length < MAX_FACTS) facts.backgrounds.push([build.rule, style]);
       if (important) {
         const raw = style.getPropertyValue(prop);
@@ -665,5 +685,5 @@
     };
   }
 
-  global.ADMSheets = { create, authoredBackground, declarations, convert, mapTokens, pickColor, quickSelector, keepShorthands, varValues, facts };
+  global.ADMSheets = { create, authoredBackground, declarations, convert, mapTokens, pickColor, quickSelector, keepShorthands, isWhite, isBgVar, varValues, facts };
 })(globalThis);

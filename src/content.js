@@ -107,6 +107,7 @@
     if (root !== doc && sources.length > (held.get(root)?.[0].length || 0)) lookAgain();
     held.set(root, [sources, mine]);
     if (root === doc && doc.readyState !== 'loading' && S.facts.schemes.size) recheckScheme();
+    markCssBadges(root);
     if (twins.candidates.size) queueIcons();
   }
 
@@ -218,9 +219,25 @@
 
   // A chart often paints its own white background with a <rect>. Its grays then belong together.
   const PAPER_MARK = 'data-adm-paper', BADGE_MARK = 'data-adm-badge';
+  const NON_RENDER = 'defs, clipPath, mask, pattern, symbol';
+  const appliedWhiteFills = new WeakMap();
+  function markCssBadges(root, force = false) {
+    if (!S.facts.whiteFills.size) return;
+    let done = appliedWhiteFills.get(root);
+    if (!done) appliedWhiteFills.set(root, done = new Set());
+    for (const selector of S.facts.whiteFills) {
+      if (!force && done.has(selector)) continue;
+      done.add(selector);
+      try {
+        for (const el of root.querySelectorAll(selector)) {
+          if (el.ownerSVGElement && !el.closest(NON_RENDER)) el.ownerSVGElement.setAttribute(BADGE_MARK, '');
+        }
+      } catch {}
+    }
+  }
   function markPaper(rect) {
     const svg = rect.ownerSVGElement, color = X.parseColor(rect.getAttribute('fill'));
-    if (!svg || svg.hasAttribute(PAPER_MARK) || !color || color[3] < 1 || X.relativeLuminance(color) < 0.7) return;
+    if (!svg || svg.hasAttribute(PAPER_MARK) || rect.closest(NON_RENDER) || !color || color[3] < 1 || X.relativeLuminance(color) < 0.7) return;
     const view = svg.getAttribute('viewBox')?.trim().split(/[\s,]+/).map(Number);
     const covers = (name, i) => {
       const size = rect.getAttribute(name) || '';
@@ -234,17 +251,18 @@
   function addHints(el) {
     if (el.localName === 'rect') markPaper(el);
     // White shapes next to black or unpainted ones: a badge with its own background. Leave its colors alone.
-    if (el.ownerSVGElement && /^(?:white|#fff(?:fff)?)$/i.test(el.getAttribute('fill') || '')) el.ownerSVGElement.setAttribute(BADGE_MARK, '');
+    if (el.ownerSVGElement && S.isWhite(el.getAttribute('fill')) && !el.closest(NON_RENDER)) el.ownerSVGElement.setAttribute(BADGE_MARK, '');
     for (const [name, [prop, role]] of HINTS) {
       const value = el.getAttribute(name);
-      if (!value || value.length > 40 || seenHints.has(name + value) || !/^[\w#(),.%\s-]+$/.test(value)) continue;
+      if (!value || value.length > 120 || seenHints.has(name + value) || !/^[\w#(),.%\s-]+$/.test(value)) continue;
       seenHints.add(name + value);
-      const dark = S.convert(role, value.trim());
+      const effectiveRole = role === 'f' && S.isBgVar(value.trim()) ? 'b' : role;
+      const dark = S.convert(effectiveRole, value.trim());
       // :where() keeps these as weak as the attribute itself.
       const parsed = X.parseColor(value.trim()), same = parsed && X.serialize(parsed);
       const rule = (selector, color) => { if (color !== value && color !== same && CSS.supports(prop, color)) hintSheet.insertRule(`:where(${selector}) { ${prop}: ${color}; }`, hintSheet.cssRules.length); };
       const selector = `[${name}="${CSS.escape(value)}"]`;
-      rule(selector + (role === 'f' ? `:not([${BADGE_MARK}] *)` : ''), dark);
+      rule(selector + (effectiveRole === 'f' ? `:not([${BADGE_MARK}] *)` : ''), dark);
       if (role === 'f' && parsed) rule(`[${PAPER_MARK}] ${selector}`, S.convert('p', value.trim()));
     }
   }
@@ -252,6 +270,7 @@
   function markInline(el) {
     if (!el.style) return; // an element of some other XML language
     const raw = el.getAttribute('style');
+    if (el.ownerSVGElement && raw && S.isWhite(el.style.fill) && !el.closest(NON_RENDER)) el.ownerSVGElement.setAttribute(BADGE_MARK, '');
     const css = raw && INLINE_COLOR.test(raw) ? S.declarations(el.style, raw.includes('url(') ? twins.inlineBuild(el) : null, true) : '';
     if (raw?.includes('!') && INLINE_COLOR.test(raw)) wrapImportant(el);
     if (!css) return setMark(el, null);
@@ -354,11 +373,14 @@
       for (const n of r.removedNodes) if (n.nodeType === 1) { removed = true; if (containsStyle(n)) styles = true; }
       for (const n of r.addedNodes) if (n.nodeType === 1) added.add(n);
     }
+    let hasSvg = false;
     for (const n of added) {
       if (!n.isConnected || added.has(n.parentNode)) continue; // the parser reports parent and child apart
       if (scan(n, root)) styles = true;
+      if (!hasSvg && S.facts.whiteFills.size && (n.localName === 'svg' || n.ownerSVGElement || n.querySelector?.('svg'))) hasSvg = true;
       if (shadowsBefore) findShadows(n);
     }
+    if (hasSvg && active) markCssBadges(root, true);
     if (styles && active) sync(root); // before the next paint
     if (removed && roots.size > 1) queuePrune();
   }
@@ -459,6 +481,7 @@
       for (const source of held.get(root)?.[0] || []) if (!retained.has(source)) twins.forget(source);
     }
     images.removeFilter(root);
+    appliedWhiteFills.delete(root);
     held.delete(root);
     roots.delete(root);
   }

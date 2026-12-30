@@ -116,6 +116,22 @@ test('light grid lines of a chart are lines, other strokes are drawings', () => 
   expect(stroke('.chart_grid', '#fff')).toBe(`stroke:${S.convert('f', '#fff')};`);
 });
 
+test('stroked non-white gray SVG shapes flip together and CSS white fills are noted for badges', () => {
+  const dial = S.declarations(block('fill:#e6e6e6;stroke:#b1b1b1'), { rule: { selectorText: '.dial' } });
+  expect(dial).toBe(`fill:${S.convert('p', '#e6e6e6')};stroke:${S.convert('p', '#b1b1b1')};`);
+  const badge = S.declarations(block('fill:#fff;stroke:#000'), { rule: { selectorText: '.badge-bg' } });
+  expect(badge).toBe(`fill:${S.convert('f', '#fff')};stroke:${S.convert('f', '#000')};`);
+  expect(S.facts.whiteFills.has('.badge-bg')).toBe(true);
+  expect(S.declarations(block('fill:#cc0000;stroke:#fff'), { rule: { selectorText: '.logo' } }))
+    .toBe(`fill:${S.convert('f', '#cc0000')};stroke:${S.convert('f', '#fff')};`);
+  expect(S.declarations(block('fill:#000;stroke:#fff'), { rule: { selectorText: '.outlined' } }))
+    .toBe(`fill:${S.convert('f', '#000')};stroke:${S.convert('f', '#fff')};`);
+  const bgFill = S.declarations(block('fill:var(--brand-highlighted-background)'), { rule: { selectorText: '.hl' } });
+  expect(bgFill).toBe(`fill:${S.convert('b', 'var(--brand-highlighted-background)')};`);
+  const bgFallback = S.declarations(block('fill:var(--card-bg, rgb(255, 255, 0))'), { rule: { selectorText: '.hl2' } });
+  expect(bgFallback).toBe(`fill:${S.convert('b', 'var(--card-bg, rgb(255, 255, 0))')};`);
+});
+
 test('quickSelector opens a trailing :is() only when nothing else changes', () => {
   expect(S.quickSelector('body:has([x="1"]) :is([data-a], .b, [c="d e"])')).toBe('body:has([x="1"]) [data-a], body:has([x="1"]) .b, body:has([x="1"]) [c="d e"]');
   expect(S.quickSelector('.x, .y > :is(.a, .b)')).toBe('.x,.y > .a, .y > .b');

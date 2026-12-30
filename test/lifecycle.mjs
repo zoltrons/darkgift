@@ -206,9 +206,16 @@ try {
     #foreign { background:url(https://cdn.test/strip.png) 0 -50px repeat-x; height:20px; color:#024 }
     #caret { width:0; border-top:4px solid #fff; border-right:4px solid transparent; border-left:4px solid transparent }
     #tip { width:0; border-bottom:9px solid #eee; border-right:9px solid transparent; border-left:9px solid transparent }
+    .badge-css-bg { fill:#fff } .dial-seg { fill:#e6e6e6; stroke:#b1b1b1 }
+    :root { --barcelona-brand-highlighted-background:#faea4e }
   </style><div id="light">light</div><div id="dark">dark</div><div id="foreign">foreign</div><div id="caret"></div><div id="tip"></div>
   <svg width="300" height="150"><rect id="paper" width="300" height="150" fill="#ffffff"/><rect id="grid" width="300" height="1" y="9" fill="#cccccc"/><text id="label" y="20" fill="#222222">x</text><path id="series" d="M0 0h9" stroke="#ff7139"/></svg>
-  <svg width="20" height="20"><path id="white" fill="#ffffff" d="M0 0h9v9z"/></svg><svg width="90" height="30"><path id="badge" d="M0 0h90v30H0z"/><path id="badge2" fill="#000" d="M0 0h90v30H0z"/><path fill="#fff" d="M9 9h9v9z"/></svg><div id="shadowicon"></div>`);
+  <svg width="20" height="20"><path id="white" fill="#ffffff" d="M0 0h9v9z"/></svg><svg width="90" height="30"><path id="badge" d="M0 0h90v30H0z"/><path id="badge2" fill="#000" d="M0 0h90v30H0z"/><path fill="#fff" d="M9 9h9v9z"/></svg>
+  <svg width="90" height="30"><path id="badge-inline" d="M0 0h90v30H0z"/><path style="fill:#fff" d="M9 9h9v9z"/></svg>
+  <svg width="90" height="30" fill="none"><g clip-path="url(#c1)"><path class="badge-css-bg" d="M0 0h90v30H0z"/><path id="badge-css-ink" fill="black" stroke="black" d="M9 9h9v9z"/></g><defs><clipPath id="c1"><rect width="90" height="30" fill="white"/></clipPath></defs></svg>
+  <svg width="24" height="24" fill="none"><g clip-path="url(#c2)"><path id="clip-icon" fill="black" d="M4 4h16v16H4z"/></g><defs><clipPath id="c2"><rect width="24" height="24" fill="white"/></clipPath></defs></svg>
+  <svg width="80" height="40"><path id="dial" class="dial-seg" d="M0 0h40v20H0z"/></svg>
+  <svg width="80" height="20"><path id="hl-bg" fill="var(--barcelona-brand-highlighted-background)" d="M0 0h80v20H0z"/></svg><div id="shadowicon"></div>`);
   await expectColor('#caret', 'borderTopColor', '#ffffff');
   await expectColor('#tip', 'borderBottomColor', surface('#eee'));
   await expectColor('#paper', 'fill', surface('#fff'));
@@ -218,6 +225,13 @@ try {
   await expectColor('#white', 'fill', '#ffffff');
   await expectColor('#badge', 'fill', '#000000');
   await expectColor('#badge2', 'fill', '#000000');
+  await expectColor('#badge-inline', 'fill', '#000000');
+  await expectColor('#badge-css-ink', 'fill', '#000000');
+  await expectColor('#badge-css-ink', 'stroke', '#000000');
+  await expectColor('#clip-icon', 'fill', '#ffffff');
+  await expectColor('#dial', 'fill', role('p', '#e6e6e6'));
+  await expectColor('#dial', 'stroke', role('p', '#b1b1b1'));
+  await expectColor('#hl-bg', 'fill', surface('#faea4e'));
   await page.waitForFunction(() => getComputedStyle(document.querySelector('#light')).backgroundImage.startsWith('url("data:'));
   await page.waitForFunction(() => getComputedStyle(document.querySelector('#foreign')).backgroundBlendMode === 'multiply');
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('#dark')).backgroundImage), 'url("https://fixture.test/strip.png")');

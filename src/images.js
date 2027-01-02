@@ -11,6 +11,7 @@
     return rect.width > 0 && rect.height > 0 && rect.width <= C.MAX_INVERTIBLE_IMAGE && rect.height <= C.MAX_INVERTIBLE_IMAGE
       && rect.width < vw * C.SIGNIFICANT_IMAGE_FRACTION && rect.height < vh * C.SIGNIFICANT_IMAGE_FRACTION;
   }
+  const canInvert = (url, rect) => (isSvgUrl(url) ? rect.width > 0 && rect.height > 0 : invertibleSize(rect));
 
   const whenIdle = (fn) => requestIdleCallback(fn, { timeout: 1000 });
 
@@ -61,7 +62,7 @@
     async function apply(img, rect) {
       const url = img.currentSrc || img.src;
       let type = 0;
-      if (url && invertibleSize(rect) && !img.closest('[data-adm-light]')) {
+      if (url && canInvert(url, rect) && !img.closest('[data-adm-light]')) {
         type = known(url);
         if (type === undefined) {
           await new Promise(whenIdle); // decoding and counting pixels can wait for the page
@@ -175,7 +176,7 @@
             if (all.every(Boolean)) found('bright', key, all.every((res) => res.bright) ? all[0].dataUrl || '' : null, all.every((res) => res.keep));
             else if (use.elements) found('bright', key, null);
           });
-        } else if (use.selector && (pseudo || invertibleSize(el.getBoundingClientRect()))) {
+        } else if (use.selector && (pseudo || canInvert(use.url, el.getBoundingClientRect()))) {
           verdict('bg', use.url).then(async (res) => { if (!res) return;
             const parts = res.dataUrl ? await Promise.all(els.map((e) => partOf(e, use, pseudo))) : [];
             const needsSprite = parts.includes('light') && !parts.includes('unknown');

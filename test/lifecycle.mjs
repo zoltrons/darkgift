@@ -796,6 +796,10 @@ try {
   await isDark();
   await expectColor('#hero-title', 'color', '#280016', 'bright WebGL canvas survives off/on toggle');
 
+  // Wide monochrome SVG <img> (e.g. banners/dividers > 260px) is inverted like Safari, unlike large raster images.
+  await add('<img id="wide-svg" src="/icon.svg" style="width:400px;height:60px">');
+  await page.waitForFunction(() => document.querySelector('#wide-svg')?.getAttribute('data-adm-img') === 'neutral');
+
   assert.deepEqual(errors, []);
   console.log('Chromium passed: cascade, variables, inline and attribute colors, late and foreign files, icons, CSSOM, shadow roots, frames, switching, opt-outs and load');
 } finally {

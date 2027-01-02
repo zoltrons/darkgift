@@ -813,3 +813,17 @@ test('SVG text fill rules lighten dark hued colors while shape fills keep brand 
   expect(pathDecl).toBe('fill:rgb(77 15 49);');
   expect(siblingDecl).toBe('fill:rgb(77 15 49);');
 });
+
+test('svgSuitsDark ignores zero-opacity gradient stops and stays linear-time on unclosed stops', () => {
+  const logo = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 242 49">
+    <path fill="#96A825" d="M0 0h10v10z"/><path fill="#E6E6E6" d="M20 0h10v10z"/>
+    <defs><linearGradient id="g"><stop stop-color="#1E1E1E" stop-opacity="0"/><stop offset="1" stop-color="#96A825"/></linearGradient></defs>
+  </svg>`;
+  const opaqueDarkStop = logo.replace('stop-opacity="0"', 'stop-opacity="0.5"');
+  expect(BG.svgSuitsDark(logo)).toBe(true);
+  expect(BG.svgSuitsDark(logo.replace('stop-opacity="0"', 'style="stop-opacity: 0%"'))).toBe(true);
+  expect(BG.svgSuitsDark(opaqueDarkStop)).toBe(false);
+  const t0 = performance.now();
+  BG.svgSuitsDark('<svg>' + '<stop stop-color="#000" '.repeat(20000));
+  expect(performance.now() - t0).toBeLessThan(200);
+});

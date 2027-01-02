@@ -444,6 +444,7 @@ function classifyBitmap(bitmap) {
 const PAINT_RE = /(?:fill|stroke|stop-color|flood-color|lighting-color|color)\s*(?:=\s*["']|:\s*)([^"';}>]+)/gi;
 const HEX_RE = /#[0-9a-f]{3,8}\b/gi;
 const SVG_NONPAINT_ATTR_RE = /\b(?:id|href|xlink:href|clip-path|mask|filter|aria-labelledby|aria-describedby)\s*=\s*(?:"[^"]*"|'[^']*')/gi;
+const SVG_ZERO_STOP_RE = /<stop\b[^<>]*\bstop-opacity\s*(?:=\s*["']?|:\s*)0(?:\.0+)?%?(?=["';\s/>])[^<>]*>/gi;
 const SVG_URL_RE = /url\([^)]*\)/gi;
 const SVG_META_TAGS = new Set(['metadata', 'title', 'desc', 'mask']);
 const SVG_SKIP_TAGS = new Set(['defs', 'style', 'title', 'desc', 'metadata', 'clippath', 'mask', 'lineargradient', 'radialgradient', 'pattern', 'symbol', 'filter']);
@@ -513,6 +514,7 @@ function stripCommentsAndTags(text, tagSet) {
 
 function stripNonPaintSvg(text) {
   return stripCommentsAndTags(text, SVG_META_TAGS)
+    .replace(SVG_ZERO_STOP_RE, '')
     .replace(SVG_NONPAINT_ATTR_RE, '')
     .replace(SVG_URL_RE, '');
 }

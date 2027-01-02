@@ -140,6 +140,26 @@
     wrapMethod(Element.prototype, 'attachShadow', (host) => {
       queueMicrotask(() => (host.isConnected ? tell(host, '__adm_shadow') : tell(document, '__adm_shadows')));
     });
+    // WebGL clears its buffer after compositing, so watch clearColor to spot bright opaque canvas backdrops.
+    const canvasLight = new WeakMap();
+    const notifyCanvas = (canvas, light, tries = 0) => {
+      if (canvasLight.get(canvas) !== light) return;
+      if (canvas.isConnected) return tell(canvas, '__adm_canvas', light ? '1' : '0');
+      if (tries < 20) requestAnimationFrame(() => notifyCanvas(canvas, light, tries + 1));
+    };
+    for (const Gl of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+      if (!Gl) continue;
+      wrapMethod(Gl.prototype, 'clearColor', (gl, [r, g, b, a]) => {
+        const canvas = gl.canvas;
+        if (!(canvas instanceof HTMLCanvasElement)) return;
+        const opaque = a >= 0.5 || gl.getContextAttributes?.()?.alpha === false;
+        const light = opaque && (0.2126 * r + 0.7152 * g + 0.0722 * b) >= 0.375;
+        const prev = canvasLight.get(canvas);
+        if (prev === light) return;
+        canvasLight.set(canvas, light);
+        if (light || prev === true) notifyCanvas(canvas, light);
+      });
+    }
   }
 
   let root = document.documentElement;

@@ -35,6 +35,7 @@
     const baseSheet = makeSheet(`:root { color-scheme: dark !important; ${X.ROLE_VARS} }
     :where(:root) { fill: #fff; }
     :where([data-adm-badge]:not([data-adm-paper], [fill])) { fill: #000; }
+    :where([data-adm-light]) { color-scheme: light; color: CanvasText; fill: #000; }
     ::placeholder { color: #a0a0a0; }
     :where([${I.ATTR}="1"]) { filter: invert(1); }
     :where([${I.ATTR}="2"]) { filter: invert(1) hue-rotate(180deg); }
@@ -218,7 +219,8 @@
   const inlineIds = new Map(); // declarations -> id
 
   // A chart often paints its own white background with a <rect>. Its grays then belong together.
-  const PAPER_MARK = 'data-adm-paper', BADGE_MARK = 'data-adm-badge';
+  const PAPER_MARK = 'data-adm-paper', BADGE_MARK = 'data-adm-badge', LIGHT_MARK = 'data-adm-light';
+  const NOT_LIGHT = `:not([${LIGHT_MARK}], [${LIGHT_MARK}] *)`;
   const NON_RENDER = 'defs, clipPath, mask, pattern, symbol';
   const appliedWhiteFills = new WeakMap();
   function markCssBadges(root, force = false) {
@@ -262,13 +264,18 @@
       const parsed = X.parseColor(value.trim()), same = parsed && X.serialize(parsed);
       const rule = (selector, color) => { if (color !== value && color !== same && CSS.supports(prop, color)) hintSheet.insertRule(`:where(${selector}) { ${prop}: ${color}; }`, hintSheet.cssRules.length); };
       const selector = `[${name}="${CSS.escape(value)}"]`;
-      rule(selector + (effectiveRole === 'f' ? `:not([${BADGE_MARK}] *)` : ''), dark);
-      if (role === 'f' && parsed) rule(`[${PAPER_MARK}] ${selector}`, S.convert('p', value.trim()));
+      rule(selector + (effectiveRole === 'f' ? `:not([${BADGE_MARK}] *, [${LIGHT_MARK}], [${LIGHT_MARK}] *)` : NOT_LIGHT), dark);
+      if (role === 'f' && parsed) rule(`[${PAPER_MARK}] ${selector}${NOT_LIGHT}`, S.convert('p', value.trim()));
+      if (name === 'fill' && effectiveRole === 'f') {
+        const textDark = S.convert('t', value.trim());
+        if (textDark !== dark) rule(`:is(text, tspan)${selector}:not([${BADGE_MARK}] *, [${LIGHT_MARK}], [${LIGHT_MARK}] *)`, textDark);
+      }
     }
   }
 
   function markInline(el) {
     if (!el.style) return; // an element of some other XML language
+    if (el.closest(`[${LIGHT_MARK}]`)) return setMark(el, null);
     const raw = el.getAttribute('style');
     if (el.ownerSVGElement && raw && S.isWhite(el.style.fill) && !el.closest(NON_RENDER)) el.ownerSVGElement.setAttribute(BADGE_MARK, '');
     const css = raw && INLINE_COLOR.test(raw) ? S.declarations(el.style, raw.includes('url(') ? twins.inlineBuild(el) : null, true) : '';
@@ -444,6 +451,78 @@
     const root = el === doc ? doc : hostShadow(el);
     if (root) queueSync(root);
   });
+  // A full-bleed bright <canvas> stays light; keep text in its container in authored colors.
+  const lightCanvases = new WeakSet();
+  let canvasHosts = new WeakMap();
+  function findCanvasHost(canvas) {
+    const cr = canvas.getBoundingClientRect();
+    if (cr.width < 200 || cr.height < 150) return null;
+    let el = canvas.parentElement;
+    while (el && el !== doc.body && el !== html && el.localName !== 'main') {
+      const r = el.getBoundingClientRect();
+      if (r.width > cr.width * 1.25 || r.height > cr.height * 1.25) return null;
+      if (cr.width >= r.width * 0.8 && cr.height >= r.height * 0.8 && /\S/.test(el.textContent)) return el;
+      el = el.parentElement;
+    }
+    return null;
+  }
+  function onCanvasLight(canvas, isLight) {
+    if (!isLight) {
+      lightCanvases.delete(canvas);
+      const old = canvasHosts.get(canvas);
+      if (old) {
+        old.removeAttribute(LIGHT_MARK);
+        canvasHosts.delete(canvas);
+        if (active && old.isConnected) scan(old, old.getRootNode());
+      }
+      return;
+    }
+    lightCanvases.add(canvas);
+    if (!active) return;
+    const attach = () => {
+      if (!active || !canvas.isConnected || !lightCanvases.has(canvas)) return;
+      const host = findCanvasHost(canvas);
+      if (!host) return false;
+      canvasHosts.set(canvas, host);
+      if (!host.hasAttribute(LIGHT_MARK)) {
+        host.setAttribute(LIGHT_MARK, '');
+        for (const el of host.querySelectorAll(`[${MARK}]`)) setMark(el, null);
+        for (const el of host.querySelectorAll(`[${I.ATTR}]`)) el.removeAttribute(I.ATTR);
+        if (host.hasAttribute(MARK)) setMark(host, null);
+        if (twins.setLightZone(true)) for (const root of roots.keys()) queueSync(root);
+      }
+      return true;
+    };
+    if (!attach()) requestAnimationFrame(() => { if (!attach()) setTimeout(attach, 400); });
+  }
+  function checkCanvases() {
+    if (!active) return;
+    let scratch = null;
+    for (const canvas of doc.querySelectorAll('canvas')) {
+      if (lightCanvases.has(canvas)) { onCanvasLight(canvas, true); continue; }
+      if (!canvas.width || !canvas.height || !findCanvasHost(canvas)) continue;
+      try {
+        if (!scratch) {
+          scratch = doc.createElement('canvas').getContext('2d', { willReadFrequently: true });
+          scratch.canvas.width = 8; scratch.canvas.height = 8;
+        }
+        scratch.clearRect(0, 0, 8, 8);
+        scratch.drawImage(canvas, 0, 0, 8, 8);
+        const d = scratch.getImageData(0, 0, 8, 8).data;
+        let opaque = 0, bright = 0;
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i + 3] < 128) continue;
+          opaque++;
+          if (X.relativeLuminance([d[i] / 255, d[i + 1] / 255, d[i + 2] / 255]) >= X.C.LUM_THRESHOLD) bright++;
+        }
+        if (opaque >= 38 && bright >= opaque * 0.6) onCanvasLight(canvas, true);
+      } catch {}
+    }
+  }
+  doc.addEventListener('__adm_canvas', (e) => {
+    const canvas = e.composedPath()[0];
+    if (canvas instanceof HTMLCanvasElement) onCanvasLight(canvas, e.detail === '1');
+  });
   doc.addEventListener('__adm_shadows', () => { shadowsBefore = true; });
   doc.addEventListener('__adm_shadow', (e) => { const root = active && hostShadow(e.composedPath()[0]); if (root) addRoot(root); });
   const hostShadow = (el) => (el instanceof HTMLElement ? el.shadowRoot || chrome.dom?.openOrClosedShadowRoot?.(el) : null);
@@ -466,7 +545,10 @@
     doc.dispatchEvent(new Event('__adm_on'));
     withoutTransitions(() => {
       addRoot(doc);
-      if (doc.readyState !== 'loading') doc.adoptedStyleSheets = [...doc.adoptedStyleSheets.filter((s) => s !== noTransitions), noTransitions];
+      if (doc.readyState !== 'loading') {
+        checkCanvases();
+        doc.adoptedStyleSheets = [...doc.adoptedStyleSheets.filter((s) => s !== noTransitions), noTransitions];
+      }
     });
   }
 
@@ -475,7 +557,7 @@
     root.removeEventListener('load', onResource, true);
     root.adoptedStyleSheets = root.adoptedStyleSheets.filter((s) => !ours.has(s) || s === noTransitions);
     for (const el of root.querySelectorAll(`[${MARK}]`)) setMark(el, null);
-    for (const name of [I.ATTR, PAPER_MARK, BADGE_MARK]) for (const el of root.querySelectorAll(`[${name}]`)) el.removeAttribute(name);
+    for (const name of [I.ATTR, PAPER_MARK, BADGE_MARK, LIGHT_MARK]) for (const el of root.querySelectorAll(`[${name}]`)) el.removeAttribute(name);
     if (retained) {
       for (const el of root.querySelectorAll('[style]')) if (isWrapped.has(el)) unwrapImportant(el);
       for (const source of held.get(root)?.[0] || []) if (!retained.has(source)) twins.forget(source);
@@ -495,6 +577,7 @@
       for (const ref of wrapped) if (ref.deref()) unwrapImportant(ref.deref());
       wrapped.clear();
       isWrapped = new WeakSet();
+      canvasHosts = new WeakMap();
       twins.reset();
     });
   }
@@ -697,7 +780,7 @@
     const onLoaded = () => {
       if (isSubframe) return;
       requestIdleCallback(() => {
-        if (active) { decideIfChanged(); findShadows(doc); } else decide(byLayout);
+        if (active) { decideIfChanged(); findShadows(doc); checkCanvases(); } else decide(byLayout);
         setTimeout(() => { S.facts.backgrounds = null; }, 3000); // a fast page finishes before its script brings the canvas
         fitPaper();
         // An app shell says nothing about the page that a script is about to render into it.

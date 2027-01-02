@@ -795,3 +795,21 @@ test('rememberImages keeps the newest origins and refuses malformed or oversized
     globalThis.chrome = original;
   }
 });
+
+test('excludeLight keeps specificity zero and places the guard before pseudo-elements', () => {
+  expect(S.excludeLight('.hero, .btn::before, .host::part(btn)::after')).toBe(
+    '.hero:where(:not([data-adm-light], [data-adm-light] *)),.btn:where(:not([data-adm-light], [data-adm-light] *))::before,.host:where(:not([data-adm-light], [data-adm-light] *))::part(btn)::after'
+  );
+  expect(S.excludeLight('::placeholder')).toBe(':where(:not([data-adm-light], [data-adm-light] *))::placeholder');
+});
+
+test('SVG text fill rules lighten dark hued colors while shape fills keep brand colors', () => {
+  const darkBurgundy = '#4d0f31';
+  const textDecl = S.declarations(block(`fill:${darkBurgundy}`), { rule: { selectorText: 'svg text.label' } });
+  const pathDecl = S.declarations(block(`fill:${darkBurgundy}`), { rule: { selectorText: 'svg path.brand' } });
+  const siblingDecl = S.declarations(block(`fill:${darkBurgundy}`), { rule: { selectorText: 'text + path' } });
+  expect(textDecl).not.toContain('rgb(77 15 49)');
+  expect(textDecl).toMatch(/fill:rgb\(/);
+  expect(pathDecl).toBe('fill:rgb(77 15 49);');
+  expect(siblingDecl).toBe('fill:rgb(77 15 49);');
+});

@@ -61,7 +61,7 @@
     async function apply(img, rect) {
       const url = img.currentSrc || img.src;
       let type = 0;
-      if (url && invertibleSize(rect)) {
+      if (url && invertibleSize(rect) && !img.closest('[data-adm-light]')) {
         type = known(url);
         if (type === undefined) {
           await new Promise(whenIdle); // decoding and counting pixels can wait for the page

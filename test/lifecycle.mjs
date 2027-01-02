@@ -769,6 +769,33 @@ try {
   });
   await expectColor('#i3499', 'backgroundColor', surface(`rgb(${200 + 3499 % 50}, ${180 + 69}, ${255 - 3499 % 7})`));
 
+  // ---- bright backdrop <canvas> keeps its container's text in authored colors; transparent canvas does not; SVG <text> lightens hued dark fills
+  await open('/');
+  await add(`<style>
+    .hero-box { position:relative; width:400px; height:240px; color:#280016 }
+    .hero-box canvas { position:absolute; inset:0; width:100%; height:100% }
+    .hero-box h1 { position:relative; color:#280016 }
+  </style>
+  <section id="light-hero" class="hero-box"><canvas id="gl-canvas" width="400" height="240"></canvas><h1 id="hero-title">Hero</h1></section>
+  <section id="trans-hero" class="hero-box"><canvas id="clear-canvas" width="400" height="240"></canvas><h1 id="trans-title">Overlay</h1></section>
+  <svg width="100" height="40"><text id="svg-hued-text" fill="#4d0f31" y="20">Label</text><path id="svg-hued-path" fill="#4d0f31" d="M0 0h10v10z"/></svg>`);
+  await page.evaluate(() => {
+    const gl = document.getElementById('gl-canvas').getContext('webgl2') || document.getElementById('gl-canvas').getContext('webgl');
+    if (gl) { gl.clearColor(0.98, 0.97, 0.96, 1); gl.clear(gl.COLOR_BUFFER_BIT); }
+    const ctx2d = document.getElementById('clear-canvas').getContext('2d');
+    ctx2d.clearRect(0, 0, 400, 240);
+  });
+  await expectColor('#hero-title', 'color', '#280016', 'bright WebGL canvas keeps authored dark text');
+  await expectColor('#trans-title', 'color', text('#280016'), 'transparent 2D canvas stays dark-mode light text');
+  await expectColor('#svg-hued-text', 'fill', text('#4d0f31'), 'SVG text lightens dark hued fill');
+  await expectColor('#svg-hued-path', 'fill', '#4d0f31', 'SVG path keeps dark hued brand fill');
+  // Toggling off and back on must preserve the bright canvas light zone even without a new clearColor call.
+  await settings({ enabled: false });
+  await isLight();
+  await settings({ enabled: true });
+  await isDark();
+  await expectColor('#hero-title', 'color', '#280016', 'bright WebGL canvas survives off/on toggle');
+
   assert.deepEqual(errors, []);
   console.log('Chromium passed: cascade, variables, inline and attribute colors, late and foreign files, icons, CSSOM, shadow roots, frames, switching, opt-outs and load');
 } finally {

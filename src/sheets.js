@@ -315,6 +315,7 @@
           facts.whiteFills.add(build.rule.selectorText);
         }
         if (prop === 'fill' && isBgVar(own)) role = 'b';
+        else if (prop === 'fill' && build?.rule && /(?:^|[\s>+~,(])(?:text|tspan)(?:[.:#\[][^\s>+~,]*)?$/i.test(build.rule.selectorText)) role = 't';
         else {
           // A non-white light-gray SVG shape with an explicit stroke (such as a gauge or diagram segment) belongs to
           // the light page canvas and flips together with its outline.
@@ -369,6 +370,15 @@
       ? ends.map((end) => before + end).join(', ') : part;
   }).join(',') : text);
 
+  const NOT_LIGHT = ':where(:not([data-adm-light], [data-adm-light] *))';
+  const PSEUDO_EL = /(?:::(?:[\w-]+(?:\([^)]*\))?)|:(?:before|after|first-line|first-letter))(?:(?:::?[\w-]+(?:\([^)]*\))?))*$/i;
+  const excludeLight = (text) => splitTop(text, /,/).map((part) => {
+    const trimmed = part.trim();
+    if (!trimmed) return part;
+    const m = PSEUDO_EL.exec(trimmed);
+    return m ? trimmed.slice(0, m.index) + NOT_LIGHT + trimmed.slice(m.index) : trimmed + NOT_LIGHT;
+  }).join(',');
+
   const group = (head, rules, build) => { const body = ruleList(rules, build); return body && `${head}{${body}}`; };
   function ruleList(rules, build) {
     let out = '';
@@ -380,7 +390,8 @@
       build.rule = rule;
       const nested = rule.cssRules;
       const body = declarations(rule.style, build) + (nested.length ? ruleList(nested, build) : '');
-      return body && `${quickSelector(rule.selectorText)}{${body}}`;
+      const sel = quickSelector(rule.selectorText);
+      return body && `${build.lightZone ? excludeLight(sel) : sel}{${body}}`;
     }
     switch (rule.constructor.name) {
       case 'CSSNestedDeclarations': return declarations(rule.style, build);
@@ -426,6 +437,7 @@
   // restyle(el) renews the rule of an element whose own style="" uses a picture.
   function create({ fetchCss, onStale, restyle, onCandidate, roots }) {
     let twins = new WeakMap();   // source sheet -> twin
+    let lightZone = false;       // true when a bright backdrop <canvas> keeps its container in authored colors
     const fetched = new Map();     // href -> { copy: readable sheet or null, users: sources to rebuild on arrival }
     const icons = new Map();       // absolute url -> replacement data URL, or selector + url -> one for the part of a sprite that this rule shows
     const candidates = new Map();  // selector + url -> { key, selector, url, ... } still to be looked at
@@ -459,7 +471,7 @@
 
     function makeBuild(source) {
       const build = {
-        base: source.href || document.baseURI, rule: null, lossy: false,
+        base: source.href || document.baseURI, rule: null, lossy: false, lightZone,
         isBright: (value) => bright.size > 0 && build.rule && bright.has(build.rule.selectorText + ' ' + /url\("([^"]*)"\)/.exec(value)?.[1]),
         rulesOf(sheet) {
           try { return sheet.cssRules; } catch {}
@@ -668,7 +680,13 @@
       twinOf, catchUp, hideRepeats, inlineBuild, mirror, prefetch, candidates,
       usersOf: (key) => users.get(key) || [],
       forget: (source) => twins.delete(source),
-      reset: () => { twins = new WeakMap(); },
+      reset: () => { twins = new WeakMap(); lightZone = false; },
+      setLightZone: (on) => {
+        if (lightZone === !!on) return false;
+        lightZone = !!on;
+        twins = new WeakMap();
+        return true;
+      },
       settle: (key) => seen.add(key), // known already, do not ask again
       // Verdicts of inspect() in images.js. A null copy takes one back. True when a twin has to be built again.
       learn(kind, key, copy) {
@@ -685,5 +703,5 @@
     };
   }
 
-  global.ADMSheets = { create, authoredBackground, declarations, convert, mapTokens, pickColor, quickSelector, keepShorthands, isWhite, isBgVar, varValues, facts };
+  global.ADMSheets = { create, authoredBackground, declarations, convert, mapTokens, pickColor, quickSelector, excludeLight, keepShorthands, isWhite, isBgVar, varValues, facts };
 })(globalThis);
